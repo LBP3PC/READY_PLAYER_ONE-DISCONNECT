@@ -928,7 +928,7 @@ const app = new Hono<App>()
 	// moves someone else onto the sandbox Tachyon servers.
 	.get('/api/staff/account-flags', requireDeveloper, listAccountFlagsHandler)
 	.put('/api/staff/account-flags', requireDeveloper, setAccountFlagsHandler)
-	// RecFlare Studio upload access. The same staff gate as moderation: a moderator
+	// Rec Blue Studio upload access. The same staff gate as moderation: a moderator
 	// decides who can upload, and the role lands on the player's next token.
 	.get('/api/staff/studio-access', listStudioAccessHandler)
 	.post('/api/staff/studio-access', grantStudioAccessHandler)

@@ -64,7 +64,7 @@ Access tokens live for 1 hour (`TOKEN_TTL_SECONDS` in `@repo/jwt`) and carry a `
 claim, so developer/moderator powers refresh on every login and every refresh grant.
 Grant those flags with `runx admin grant-developer` / `grant-moderator`.
 
-`betastudio` is a separate claim. RecFlare Studio treats it as permission to upload,
+`betastudio` is a separate claim. Rec Blue Studio treats it as permission to upload,
 and developer does not include it. It is stamped from the account's `hasStudio` flag,
 or from a Discord link holding a role named in `STUDIO_ROLLOUT`
 (`RECFLARE_STUDIO_ROLLOUT` in the root `.env`) — a staged Studio rollout to a Discord

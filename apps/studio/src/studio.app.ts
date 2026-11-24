@@ -49,7 +49,7 @@ const BUNDLE_REQUIRED = 'Both a Windows bundle and an Android bundle are require
 const UPLOAD_FIRST =
 	'Upload the room before building locally. The latest save is where this build is recorded.'
 const NOT_AUTHORIZED =
-	'You do not have authorization to upload RecFlare Studio content at this time.'
+	'You do not have authorization to upload Rec Blue Studio content at this time.'
 
 /** `skip` >= 0 and `take` > 0, or the editor gets an empty page instead of an error. */
 function cloudBuildPage(c: Context<App>): {

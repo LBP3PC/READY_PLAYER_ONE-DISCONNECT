@@ -132,7 +132,7 @@ platforms (Steam and Meta), so a `cached_login` naming 101 is refused outright, 
 the login picker filters to those same platforms (`CACHED_LOGIN_PLATFORMS`). That
 filter matters for privacy as well as correctness: the picker is public and
 unauthenticated, so without it `GET /cachedlogin/forplatformid/101/<snowflake>`
-would tell anyone which RecFlare account a given Discord user owns.
+would tell anyone which Rec Blue account a given Discord user owns.
 
 Storing the link there is what makes the claim once-only **per Discord user**, not
 per account: a second claim from the same Discord member on a different account is

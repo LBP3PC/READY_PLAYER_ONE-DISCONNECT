@@ -19,7 +19,7 @@ import type { App } from './context'
 /**
  * Studio upload access, as the website manages it.
  *
- * RecFlare Studio opens `/settings/recroomstudio` from the dialog that says the
+ * Rec Blue Studio opens `/settings/recroomstudio` from the dialog that says the
  * account cannot upload. That page reads {@link studioAccessStatusHandler} for
  * the signed-in player. Staff add and remove people through the routes under
  * `/api/staff/studio-access`, behind the same `requireStaff` gate as moderation.

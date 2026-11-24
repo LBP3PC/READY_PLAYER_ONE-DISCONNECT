@@ -97,7 +97,7 @@ export const PLATFORM_BACKFILL_SQL = `INSERT OR IGNORE INTO platform_account (ac
  * broken that promise in two ways at once. The client would be offered an account it can
  * never log into (the grant refuses platform 101 outright), and, worse, the picker is
  * PUBLIC and unauthenticated: `GET /cachedlogin/forplatformid/101/<snowflake>` would have
- * told anyone which RecFlare account a given Discord user owns, and the bulk route would
+ * told anyone which Rec Blue account a given Discord user owns, and the bulk route would
  * have done it for a list of them at once. A Discord id is trivially readable by anyone in
  * a shared server, so that is a deanonymisation of every player who claimed benefits.
  *

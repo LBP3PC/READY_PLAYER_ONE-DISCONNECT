@@ -234,7 +234,7 @@ const UPLOAD_FIRST =
 	'Upload the room before building locally. The latest save is where this build is recorded.'
 const BUNDLE_REQUIRED = 'Both a Windows bundle and an Android bundle are required.'
 const NOT_AUTHORIZED =
-	'You do not have authorization to upload RecFlare Studio content at this time.'
+	'You do not have authorization to upload Rec Blue Studio content at this time.'
 const STUDIO_ROLES = ['gameClient', 'screenshare', 'betastudio']
 
 async function insertSubRoom(

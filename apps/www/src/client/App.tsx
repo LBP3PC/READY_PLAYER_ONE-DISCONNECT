@@ -1057,7 +1057,7 @@ function BenefitsPanel({ account, config }: { account: SelfAccount; config: Site
 			</p>
 			<p className="muted">
 				Claiming as <strong>@{account.username}</strong> (#{account.accountId}). A Discord account
-				can claim on one RecFlare account only.
+				can claim on one Rec Blue account only.
 			</p>
 
 			{error && <p className="error">{error}</p>}
@@ -1208,7 +1208,7 @@ function ClaimPage({
 				<section className="card">
 					<h2>Sign in first</h2>
 					<p className="muted">
-						Benefits are granted to a RecFlare account, so we need to know which one is yours before
+						Benefits are granted to a Rec Blue account, so we need to know which one is yours before
 						you verify with Discord. If you were part-way through a claim, start it again from your
 						account page once you’re signed in.
 					</p>
@@ -3629,7 +3629,7 @@ function NavBar({
 		<header className="nav">
 			<div className="nav-backdrop" aria-hidden="true" />
 			<Link to="/" navigate={navigate} className="brand">
-				RecFlare
+				Rec Blue
 			</Link>
 			<nav className="nav-links">
 				<Link
@@ -3953,7 +3953,7 @@ function Chevron({ next }: { next?: boolean }) {
 	)
 }
 
-/** What RecFlare is, under the fold, for whoever wants it. */
+/** What Rec Blue is, under the fold, for whoever wants it. */
 function About({ slides, error }: { slides: Slide[] | null; error: string }) {
 	// The feed answering is proof the server replied, so the indicator can't claim
 	// the server is up when it isn't.
@@ -4470,7 +4470,7 @@ function DiscordLoginPage({
 		return (
 			<main className="shell">
 				<section className="card">
-					<h2>Welcome to RecFlare</h2>
+					<h2>Welcome to Rec Blue</h2>
 					<p>
 						Your account is ready, linked to your Discord. Your username is{' '}
 						<strong>@{created.username}</strong> — you can change it on your account page.

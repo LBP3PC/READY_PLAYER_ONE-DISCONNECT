@@ -581,7 +581,7 @@ async function roleFilterAnswer(c: Context<App>, role: 'developer' | 'moderator'
  *
  * `betastudio` rides on `studio` — the account's Studio access as `hasStudioAccess`
  * resolves it: the `hasStudio` flag staff set from the website, OR a Discord link holding
- * a role in the `STUDIO_ROLLOUT` var — and developer does not imply it. RecFlare Studio
+ * a role in the `STUDIO_ROLLOUT` var — and developer does not imply it. Rec Blue Studio
  * treats that exact claim as Full access, which is what lets the editor upload. The
  * caller resolves it (it costs a link read) so this stays a pure projection of the
  * account. `influencer` rides on `isInfluencer` (`runx admin grant-influencer`) and lives
@@ -1505,7 +1505,7 @@ const app = new Hono<App>()
 				'account flagged `isJunior`. `screenshare` requires a staff grant on the Studio Access',
 				'page. `betastudio` is stamped',
 				'from the account’s `hasStudio` flag (staff set it on the website) or from a Discord',
-				'link holding a role in the `STUDIO_ROLLOUT` var. RecFlare Studio',
+				'link holding a role in the `STUDIO_ROLLOUT` var. Rec Blue Studio',
 				'treats that claim as permission to upload; `developer` does not confer it. A junior',
 				'also carries',
 				'the `rn.privilege` CLAIM (`BanVChat`, `BanRmChat`) — scope-shaped name, but the',

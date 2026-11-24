@@ -381,7 +381,7 @@ async function kickLinkedAccounts(c: Context<App>, report: ReportRow, moderatorI
 
 /** What the Coach tells everyone who reported a player once that player is banned. */
 const REPORTER_THANKS =
-	"We've taken action against a player you've previously reported for bad conduct. Thank you for helping keep RecFlare a friendly and welcoming place!"
+	"We've taken action against a player you've previously reported for bad conduct. Thank you for helping keep Rec Blue a friendly and welcoming place!"
 
 /** The most reporters one ban thanks — each is a D1 write inside the ban's own request. */
 const MAX_REPORTERS_THANKED = 200

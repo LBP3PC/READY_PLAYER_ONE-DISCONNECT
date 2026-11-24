@@ -4,7 +4,7 @@
 	// www.recblue.net (deployed by hand from `hosting/`, see its wrangler-www.jsonc), and
 	// custom domains follow the WORKER NAME: deploying this app as `www` replaced the live
 	// site with this SPA on 2026-11-24. This one deploys under its own name, on workers.dev.
-	"name": "recflare-web",
+	"name": "recblue-web",
 	"main": "src/www.app.ts",
 	"compatibility_date": "2026-06-16",
 	"compatibility_flags": ["nodejs_compat"],

@@ -1,10 +1,10 @@
-# RecFlare
+# Rec Blue
 
 <img width="1063" height="409" alt="image" src="https://github.com/user-attachments/assets/521d5b11-fb93-4900-9158-71d51d2343ae" />
 
 ![badge](https://github.com/djdevin/recflare/actions/workflows/test.yml/badge.svg?branch=main)
 
-RecFlare is a scalable implementation of RecNet — the Rec Room backend — built on
+Rec Blue is a scalable implementation of RecNet — the Rec Room backend — built on
 Cloudflare Workers. It implements the network services the Rec Room client talks
 to — accounts, auth, rooms, matchmaking, economy, chat, notifications, and more —
 each as an independent Node.js Worker on their own subdomains, just how RecNet was.
@@ -25,7 +25,7 @@ There are already so many multiplayer clones, why?
 
 # Infrastructure
 
-RecFlare uses a true microservice architecture which is infinitely scalable
+Rec Blue uses a true microservice architecture which is infinitely scalable
 and could support the same number of concurrent users as the original game. It
 will never run out of CPU, memory, or disk space.
 
@@ -36,7 +36,7 @@ resulting in bugs getting fixed faster. I hope.
 
 ## Game client
 
-See [RecFlare Client](https://github.com/djdevin/recflare-client) for the official RecFlare build.
+See [Rec Blue Client](https://github.com/djdevin/recflare-client) for the official Rec Blue build.
 
 These game builds are supported:
 

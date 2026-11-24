@@ -1018,7 +1018,7 @@ it('sends a sign-in back to its own redirect, derived from the request origin', 
 })
 
 // The once-only guard the claim is built on. Without it, one Discord member holding the
-// role could walk it around every RecFlare account they own; with it, the second claim is
+// role could walk it around every Rec Blue account they own; with it, the second claim is
 // refused and the first account keeps the benefit. Exercised at the two lookups the route
 // asks, since the route's own path to them runs through discord.com.
 it('tells a repeat claim from a second account claiming the same discord identity', async () => {
@@ -1047,7 +1047,7 @@ it('tells a repeat claim from a second account claiming the same discord identit
 
 // A Discord link must never become a way INTO an account. The login picker is public and
 // unauthenticated, so listing one would both offer the client an account it can't redeem
-// (the grant refuses platform 101) and tell anyone which RecFlare account a Discord user
+// (the grant refuses platform 101) and tell anyone which Rec Blue account a Discord user
 // owns — a snowflake is readable by anyone sharing a server with them. `auth` owns that
 // gate; this pins that the platform www writes to is one the gate actually excludes.
 it('stores the discord identity on a platform the login picker will not list', () => {
@@ -1777,7 +1777,7 @@ it('thanks everyone who reported a player when that player is banned', async () 
 	)
 
 	const text =
-		"We've taken action against a player you've previously reported for bad conduct. Thank you for helping keep RecFlare a friendly and welcoming place!"
+		"We've taken action against a player you've previously reported for bad conduct. Thank you for helping keep Rec Blue a friendly and welcoming place!"
 	for (const reporter of [8251, 8252]) {
 		const inbox = await getNotificationsForPlayer(env.DB, reporter)
 		expect(inbox).toHaveLength(1)
@@ -3715,7 +3715,7 @@ it('decodes a bot member read: roles, gone, halt and error', async () => {
 
 // ---- Studio upload access ---------------------------------------------------
 //
-// RecFlare Studio treats the JWT role `betastudio` as permission to upload. Staff
+// Rec Blue Studio treats the JWT role `betastudio` as permission to upload. Staff
 // set the account's `hasStudio` flag here; auth stamps it onto the next login and
 // the next refresh. A signed-in player can ask about themselves. They cannot see or
 // edit the list.

@@ -1,12 +1,12 @@
 # Deploying
 
-These are the instructions for deploying the RecFlare infrastructure to Cloudflare.
+These are the instructions for deploying the Rec Blue infrastructure to Cloudflare.
 
 ## Why Cloudflare?
 
 - **Makes it easy to mirror RecNet**
   Rec Room's backend is (was) a set of independent microservices, not one big monolith.
-  Modeling each service as its own isolated Worker keeps RecFlare's structure close to
+  Modeling each service as its own isolated Worker keeps Rec Blue's structure close to
   the real thing — services scale,
   fail, and deploy independently — instead of collapsing everything into a single
   giant server.
@@ -32,7 +32,7 @@ Short answer, no. The services are plain [Hono](https://hono.dev) apps, so the r
 code isn't tied to Cloudflare and can be deployed to other hosting providers —
 AWS, Vercel, Netlify, Fly.io, a plain Node/Bun server, and so on.
 
-Long answer: the catch is everything _around_ the code. RecFlare leans on Cloudflare for the
+Long answer: the catch is everything _around_ the code. Rec Blue leans on Cloudflare for the
 deployment (Wrangler) and infrastructure layer — custom-domain routing per service, plus the
 storage bindings (D1, KV, R2, Durable Objects) the workers use. On another
 provider you'll need to provide equivalents (per-service routing, databases,
@@ -43,7 +43,7 @@ services but would require small code changes.
 
 ## Prerequisites
 
-**You must have all these requirements or RecFlare will not work!**
+**You must have all these requirements or Rec Blue will not work!**
 
 - node 24 (https://nodejs.org)
 - pnpm (install with `npm install -g pnpm`)

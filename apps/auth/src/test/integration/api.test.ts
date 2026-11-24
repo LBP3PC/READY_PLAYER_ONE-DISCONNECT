@@ -468,7 +468,7 @@ describe('auth worker routes', () => {
 	//    `unsupported`). Listing one offers the client an account it can never log into.
 	//  - These routes are PUBLIC and unauthenticated, and a Discord snowflake is readable by
 	//    anyone sharing a server with its owner. Answering here would turn the login picker
-	//    into a lookup from "Discord user" to "their RecFlare account", for every player who
+	//    into a lookup from "Discord user" to "their Rec Blue account", for every player who
 	//    ever claimed benefits.
 	//
 	// The bare-id route is checked too, and it is the easier one to miss: it matches on ANY
@@ -704,8 +704,8 @@ describe('auth worker routes', () => {
 			)
 		) as Record<string, unknown>
 		expect(payload.sub).toBe('42') // account_id from the body is honored
-		expect(payload.iss).toBe('https://auth.recflare.net')
-		expect(payload.aud).toBe('https://auth.recflare.net')
+		expect(payload.iss).toBe('https://auth.recblue.net')
+		expect(payload.aud).toBe('https://auth.recblue.net')
 		expect(payload.role).toContain('gameClient')
 		// Screen sharing is disabled until staff explicitly grant it.
 		expect(payload.role).not.toContain('screenshare')
@@ -760,7 +760,7 @@ describe('auth worker routes', () => {
 		expect(payload.role).not.toContain('betastudio')
 	})
 
-	// RecFlare Studio treats the role claim `betastudio` as permission to upload.
+	// Rec Blue Studio treats the role claim `betastudio` as permission to upload.
 	// It is stamped from the account's hasStudio flag on every mint path — password,
 	// refresh, and the Studio device grant — and a refresh after a revoke drops it. A
 	// token that kept the role for the rest of the day would leave a removed player

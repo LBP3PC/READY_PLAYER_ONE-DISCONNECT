@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { call, isAdmin, useAction } from './api'
 
 /**
- * Studio access: who may upload from RecFlare Studio (and use the Avatar Studio features
+ * Studio access: who may upload from Rec Blue Studio (and use the Avatar Studio features
  * and screen sharing), in two places.
  *
  * `/settings/recroomstudio` (StudioAccessPage) is the page the editor's "not authorized to
@@ -141,7 +141,7 @@ function AccessPage({
 			<section className="card">
 				<p className="muted">
 					{kind === 'studio'
-						? 'Manage permission to upload from RecFlare Studio.'
+						? 'Manage permission to upload from Rec Blue Studio.'
 						: kind.startsWith('avatar-')
 							? 'Grant this Avatar Studio feature independently. Studio upload access is also required. Roomie equipment still requires developer access.'
 							: 'Screen sharing is disabled by default. Staff can enable it for individual users.'}{' '}
@@ -252,7 +252,7 @@ export function StudioAccessPage(props: Props) {
 	const staff = props.account != null && isAdmin()
 	return (
 		<main className="shell wide">
-			<h1>RecFlare Studio access</h1>
+			<h1>Rec Blue Studio access</h1>
 			{staff && (
 				<p className="muted">
 					This page shows your own access. The whitelists are on the{' '}

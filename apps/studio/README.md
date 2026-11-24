@@ -1,6 +1,6 @@
 # studio
 
-The RecFlare Studio host (`https://studio.<domain>`).
+The Rec Blue Studio host (`https://studio.<domain>`).
 
 Device login stays on Auth, `GET /account/me` stays on Accounts, and the approval
 page is WWW `/device`. This worker queues cloud builds, accepts completed bundles,

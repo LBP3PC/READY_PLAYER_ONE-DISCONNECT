@@ -1,7 +1,7 @@
 /**
  * Combined ("facade") worker.
  *
- * Mounts each RecFlare worker inside a single deployable Worker WITHOUT modifying the
+ * Mounts each Rec Blue worker inside a single deployable Worker WITHOUT modifying the
  * originals: every app is imported by relative path and bundled by esbuild at build
  * time. Production routing mirrors the split deployment — requests are dispatched on
  * the request's subdomain (`accounts.<domain>` -> the `accounts` app), so the sub-app
