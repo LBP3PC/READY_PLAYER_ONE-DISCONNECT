@@ -1136,6 +1136,7 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 		'/api/staff/players/1/gift-tokens',
 		'/api/staff/players/1/gift-item',
 		'/api/staff/players/1/gift-xp',
+		'/api/staff/players/1/set-level',
 		'/api/staff/players/1/username-changes',
 		'/api/staff/players/1/clear-password',
 		'/api/staff/players/1/clear-dorm',
@@ -1164,6 +1165,7 @@ it('refuses every staff endpoint without a token, and without a staff role', asy
 	for (const path of writes.filter(
 		(p) =>
 			p.includes('/gift-') ||
+			p.includes('/set-level') ||
 			p.includes('/grant-plus') ||
 			p.endsWith('/sync') ||
 			p.endsWith('/supporter-gift')
@@ -3086,9 +3088,48 @@ it('gifts a player XP in a gift box', async () => {
 	])
 })
 
+it('sets a player level outright, up or down, with no gift and no level-up reward', async () => {
+	const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+	await hub().fetch('http://do/all', { method: 'DELETE' })
+	await updateAccount(env.DB, 8365, { username: 'Jumper' })
+
+	const res = await devPost('/api/staff/players/8365/set-level', 8110, { level: 42 })
+	expect(res.status).toBe(200)
+	expect(await res.json()).toMatchObject({ playerId: 8365, level: 42, xp: 0 })
+	await expect(getProgression(env.DB, 8365)).resolves.toEqual({ PlayerId: 8365, Level: 42, XP: 0 })
+	// Nothing is paid on the way: no gift box, so no level-up tokens either.
+	expect(await getPendingGifts(env.DB, 8365)).toHaveLength(0)
+
+	// Down as well as up, and the XP into the level restarts at 0 either way.
+	const down = await devPost('/api/staff/players/8365/set-level', 8110, { level: 3 })
+	expect(await down.json()).toMatchObject({ level: 3, xp: 0 })
+
+	const frames = (await (await hub().fetch('http://do/all')).json()) as Array<{
+		playerId: number
+		notificationType: number | string
+		data: Record<string, unknown>
+	}>
+	expect(frames.map((f) => [f.playerId, f.notificationType])).toEqual([
+		[8365, 'PlayerProgressionLevelUpdate'],
+		[8365, 'PlayerProgressionLevelUpdate'],
+	])
+	expect(frames[1].data).toEqual({ PlayerId: 8365, Level: 3, XP: 0 })
+
+	expect(await auditRows('set_level', 8365)).toEqual([
+		{ actor: 8110, data: { playerId: 8365, level: 42, xp: 0 } },
+		{ actor: 8110, data: { playerId: 8365, level: 3, xp: 0 } },
+	])
+
+	// The ladder's ends are the bounds, and an id that names nobody is a 404.
+	expect((await devPost('/api/staff/players/8365/set-level', 8110, { level: 0 })).status).toBe(400)
+	expect((await devPost('/api/staff/players/8365/set-level', 8110, { level: 141 })).status).toBe(400)
+	expect((await devPost('/api/staff/players/8365/set-level', 8110, { level: 7.5 })).status).toBe(400)
+	expect((await devPost('/api/staff/players/999999/set-level', 8110, { level: 10 })).status).toBe(404)
+})
+
 it('refuses an XP gift that is not a positive whole number, too large, or to nobody', async () => {
 	await updateAccount(env.DB, 8351, { username: 'Stuck' })
-	for (const amount of [0, -5, 1.5, 'lots', 101]) {
+	for (const amount of [0, -5, 1.5, 'lots', 100_001]) {
 		expect((await devPost('/api/staff/players/8351/gift-xp', 8110, { amount })).status).toBe(400)
 	}
 	expect(

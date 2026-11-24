@@ -208,6 +208,14 @@ describe('GET /sections/bulk', () => {
 		expect(sections.map((s) => s.id)).toEqual(['Rooms_MyRooms_Play'])
 	})
 
+	// The watch home is not a Play-tab page: its rows live in `WatchHome.json` and used to be
+	// absent from the catalogue, so a refresh of the sections the watch already knows came
+	// back as an empty list. Every page source's rows are in the catalogue now.
+	it('serves the watch home sections by id', async () => {
+		const sections = await bulk(['Rooms_MostPopular', 'Rooms_ForYou_WatchHome'])
+		expect(sections.map((s) => s.id)).toEqual(['Rooms_ForYou_WatchHome', 'Rooms_MostPopular'])
+	})
+
 	it('answers an empty array when no id matches', async () => {
 		expect(await bulk(['nope'])).toEqual([])
 	})
@@ -226,7 +234,16 @@ describe('GET /sections/bulk', () => {
 	it('is also reachable through the page-source route, unfiltered', async () => {
 		const res = await SELF.fetch('https://discovery.example.com/sections/pagesource/sections')
 		expect(res.status).toBe(200)
-		expect((await res.json()) as Section[]).toHaveLength(14)
+		// The catalogue is the UNION of every page source's rows, not just the Play tab's: a
+		// watch section or a store carousel asked for by id has to be in it, or the bulk
+		// lookup answers nothing for it and the client draws no row.
+		const ids = ((await res.json()) as Section[]).map((section) => field(section, 'id') as string)
+		expect(new Set(ids).size).toBe(ids.length)
+		expect(ids).toContain('Rooms_ForYou_WatchHome')
+		expect(ids).toContain('Rooms_StaffPicks_PlayHighlight')
+		expect(ids).toContain('StoreItemCarousel_UnifiedAlgorithmicList_Headwear')
+		expect(ids).toContain('store-featured-hot')
+		expect(ids).toContain('store-consumables-all')
 	})
 
 	// The response is a SUBSET of the file, so it must never be answered with the file's

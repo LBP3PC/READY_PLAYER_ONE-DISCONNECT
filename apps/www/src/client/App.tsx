@@ -996,7 +996,7 @@ function BenefitsPanel({ account, config }: { account: SelfAccount; config: Site
 			</p>
 			<p className="muted">
 				Claiming as <strong>@{account.username}</strong> (#{account.accountId}). A Discord account
-				can claim on one RecFlare account only.
+				can claim on one REC BLUE account only.
 			</p>
 
 			{error && <p className="error">{error}</p>}
@@ -1147,7 +1147,7 @@ function ClaimPage({
 				<section className="card">
 					<h2>Sign in first</h2>
 					<p className="muted">
-						Benefits are granted to a RecFlare account, so we need to know which one is yours before
+						Benefits are granted to a REC BLUE account, so we need to know which one is yours before
 						you verify with Discord. If you were part-way through a claim, start it again from your
 						account page once you’re signed in.
 					</p>
@@ -1841,8 +1841,10 @@ function StaffPlayerActions({ account, navigate }: { account: PublicAccount; nav
 	const [confirmingDorm, setConfirmingDorm] = useState(false)
 	const [itemId, setItemId] = useState('')
 	const [xp, setXp] = useState('')
+	const [level, setLevel] = useState('')
 	const gift = useAction()
 	const xpGift = useAction()
+	const levelSet = useAction()
 	const itemGift = useAction()
 	const usernameChange = useAction()
 	const clearPassword = useAction()
@@ -1939,11 +1941,49 @@ function StaffPlayerActions({ account, navigate }: { account: PublicAccount; nav
 							</span>
 							<span className="hint">
 								Arrives as a gift box. Levels it crosses count, but don&apos;t pay their level-up
-								rewards.
+								rewards. Up to 100,000 XP per gift.
 							</span>
 						</label>
 						{xpGift.error && <p className="error">{xpGift.error}</p>}
 						{xpGift.done && <p className="ok">{xpGift.done}</p>}
+					</form>
+
+					<form
+						onSubmit={(e) => {
+							e.preventDefault()
+							void levelSet.run(async () => {
+								const res = await call<{ level: number; xp: number }>(`${base}/set-level`, {
+									authed: true,
+									json: { level: Number(level) },
+								})
+								setLevel('')
+								return `@${account.username} is now level ${res.level}, with ${res.xp} XP into it.`
+							})
+						}}
+					>
+						<label>
+							Set level
+							<span className="staff-gift">
+								<input
+									type="number"
+									min={1}
+									step={1}
+									inputMode="numeric"
+									value={level}
+									required
+									onChange={(e) => setLevel(e.target.value)}
+								/>
+								<button type="submit" disabled={levelSet.pending}>
+									{levelSet.pending ? 'Setting…' : 'Set'}
+								</button>
+							</span>
+							<span className="hint">
+								Puts them AT that level, XP into it at 0 — down as well as up. No gift and no
+								level-up reward: nothing was earned. 1 to 140.
+							</span>
+						</label>
+						{levelSet.error && <p className="error">{levelSet.error}</p>}
+						{levelSet.done && <p className="ok">{levelSet.done}</p>}
 					</form>
 
 					<form
@@ -2881,7 +2921,7 @@ function NavBar({
 	return (
 		<header className="nav">
 			<Link to="/" navigate={navigate} className="brand">
-				RecFlare
+				REC BLUE
 			</Link>
 			<nav className="nav-links">
 				<a href={DISCORD_INVITE} target="_blank" rel="noreferrer">
@@ -3157,7 +3197,7 @@ function Chevron({ next }: { next?: boolean }) {
 	)
 }
 
-/** What RecFlare is, under the fold, for whoever wants it. */
+/** What REC BLUE is, under the fold, for whoever wants it. */
 function About({ slides, error }: { slides: Slide[] | null; error: string }) {
 	// The feed answering is proof the server replied, so the indicator can't claim
 	// the server is up when it isn't.
@@ -3674,7 +3714,7 @@ function DiscordLoginPage({
 		return (
 			<main className="shell">
 				<section className="card">
-					<h2>Welcome to RecFlare</h2>
+					<h2>Welcome to REC BLUE</h2>
 					<p>
 						Your account is ready, linked to your Discord. Your username is{' '}
 						<strong>@{created.username}</strong> — you can change it on your account page.

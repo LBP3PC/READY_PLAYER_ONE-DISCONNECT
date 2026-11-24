@@ -25,9 +25,28 @@ export const PROGRESSION_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS progression (
 		account_id INTEGER PRIMARY KEY,
 		level INTEGER NOT NULL DEFAULT 1,
-		xp INTEGER NOT NULL DEFAULT 0
+		xp INTEGER NOT NULL DEFAULT 0,
+		levels_day TEXT,
+		levels_today INTEGER NOT NULL DEFAULT 0
 	)`,
 ]
+
+/**
+ * Le nombre de niveaux qu'un joueur peut franchir par JOUR civil (UTC), tous gains confondus.
+ * Passé ce plafond, l'XP continue de s'accumuler mais ne se dépense plus en niveaux
+ * jusqu'au lendemain : le joueur repart avec une nouvelle réserve de six niveaux.
+ *
+ * `levels_day`/`levels_today` sur la ligne de progression portent le compte du jour — le
+ * jour auquel il se rapporte et les niveaux déjà payés ce jour-là — pour que le plafond soit
+ * une propriété de la ligne, et non de l'appelant : deux récompenses qui arrivent ensemble
+ * se partagent la même réserve au lieu d'en ouvrir chacune une.
+ */
+export const MAX_LEVELS_PER_DAY = 6
+
+/** Le jour civil UTC d'un instant, la clé que `levels_day` stocke (`YYYY-MM-DD`). */
+function utcDay(now: Date = new Date()): string {
+	return now.toISOString().slice(0, 10)
+}
 
 /**
  * XP to leave each level, indexed BY LEVEL — `LEVEL_REQUIRED_XP[1]` is what a level-1 player
@@ -45,6 +64,16 @@ export const LEVEL_REQUIRED_XP: readonly number[] = [
 	0, 10, 10, 10, 20, 20, 20, 20, 20, 20, 20, 45, 45, 45, 45, 45, 45, 45, 45, 45, 45, 115, 115, 115,
 	115, 115, 115, 115, 115, 115, 115, 360, 360, 360, 360, 360, 360, 360, 360, 360, 360, 1080, 1080,
 	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	// 51–140 : la queue ajoutée (90 niveaux à 1080 XP chacun).
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
+	1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080, 1080,
 ]
 
 /** A consumable reward rather than a clothing item — no star tier of its own. */
@@ -82,6 +111,16 @@ export const LEVEL_REWARDS: readonly number[] = [
 	30, 20, 20, 20, 30, 20, 20, 20, 20, 30,
 	// 41–50: 4-Star to the top, then the game's only 5-Star.
 	30, 30, 30, 30, 30, 30, 30, 30, 30, 50,
+	// 51–140 : même récompense que le haut de l’échelle (4 étoiles).
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+	30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
 ]
 
 /** What reaching a level pays out, or null when it pays nothing. */
@@ -111,14 +150,20 @@ export const MAX_LEVEL = LEVEL_REQUIRED_XP.length - 1
  * A cost of 0 or less stops the loop rather than looping forever — the level-0 entry is 0,
  * and a future config could zero one by mistake.
  */
-export function applyLevelUps(level: number, xp: number): { level: number; xp: number } {
+export function applyLevelUps(
+	level: number,
+	xp: number,
+	maxLevels: number = MAX_LEVEL
+): { level: number; xp: number } {
 	let currentLevel = level
 	let remaining = xp
-	while (currentLevel < MAX_LEVEL) {
+	let gained = 0
+	while (currentLevel < MAX_LEVEL && gained < maxLevels) {
 		const cost = LEVEL_REQUIRED_XP[currentLevel] ?? 0
 		if (cost <= 0 || remaining < cost) break
 		remaining -= cost
 		currentLevel += 1
+		gained += 1
 	}
 	return { level: currentLevel, xp: remaining }
 }
@@ -166,31 +211,66 @@ export function levelsReached(grant: XpGrant): number[] {
  *
  * Non-positive amounts are dropped rather than written: nothing takes XP away, and a 0 XP
  * grant would otherwise create a row that says the same as no row at all.
+ *
+ * The day's level allowance ({@link MAX_LEVELS_PER_DAY}) is applied here, the one write path,
+ * so every reward that pays XP is subject to it. A grant that arrives after the allowance is
+ * spent banks its XP and levels nothing: the XP stays on the row, and the next day's allowance
+ * spends it. `levelsGained` is what actually happened, so a caller announces — and rewards —
+ * only the levels the player really reached.
  */
 export async function addXp(db: D1Database, accountId: number, xp: number): Promise<XpGrant> {
 	if (xp <= 0) return { progression: await getProgression(db, accountId), levelsGained: 0 }
+	const day = utcDay()
 	const row = await db
 		.prepare(
-			`INSERT INTO progression (account_id, level, xp) VALUES (?1, 1, ?2)
+			`INSERT INTO progression (account_id, level, xp, levels_day, levels_today)
+			 VALUES (?1, 1, ?2, ?3, 0)
 			 ON CONFLICT (account_id) DO UPDATE SET xp = progression.xp + excluded.xp
-			 RETURNING level, xp`
+			 RETURNING level, xp, levels_day, levels_today`
 		)
-		.bind(accountId, xp)
-		.first<{ level: number; xp: number }>()
+		.bind(accountId, xp, day)
+		.first<{ level: number; xp: number; levels_day: string | null; levels_today: number }>()
 	if (row === null) return { progression: defaultProgression(accountId), levelsGained: 0 }
 
-	const leveled = applyLevelUps(row.level, row.xp)
+	const levelsToday = row.levels_day === day ? row.levels_today : 0
+	const allowance = Math.max(0, MAX_LEVELS_PER_DAY - levelsToday)
+	const leveled = applyLevelUps(row.level, row.xp, allowance)
 	const levelsGained = leveled.level - row.level
-	if (levelsGained > 0) {
+	if (levelsGained > 0 || row.levels_day !== day) {
 		await db
-			.prepare('UPDATE progression SET level = ?2, xp = ?3 WHERE account_id = ?1')
-			.bind(accountId, leveled.level, leveled.xp)
+			.prepare(
+				'UPDATE progression SET level = ?2, xp = ?3, levels_day = ?4, levels_today = ?5 WHERE account_id = ?1'
+			)
+			.bind(accountId, leveled.level, leveled.xp, day, levelsToday + levelsGained)
 			.run()
 	}
 	return {
 		progression: { PlayerId: accountId, Level: leveled.level, XP: leveled.xp },
 		levelsGained,
 	}
+}
+
+/**
+ * PUT a player AT `level` — the operator's direct set, not a grant. Nothing is spent on the
+ * way, so no XP is subtracted, no level-up reward is paid, and the day's allowance
+ * ({@link MAX_LEVELS_PER_DAY}) is not consulted: that allowance governs XP, not an
+ * operator. The XP into the new level starts at 0, and the level is clamped to
+ * 1..{@link MAX_LEVEL}.
+ */
+export async function setProgressionLevel(
+	db: D1Database,
+	accountId: number,
+	level: number
+): Promise<Progression> {
+	const target = Math.min(MAX_LEVEL, Math.max(1, Math.trunc(level)))
+	await db
+		.prepare(
+			`INSERT INTO progression (account_id, level, xp) VALUES (?1, ?2, 0)
+			 ON CONFLICT (account_id) DO UPDATE SET level = excluded.level, xp = 0`
+		)
+		.bind(accountId, target)
+		.run()
+	return { PlayerId: accountId, Level: target, XP: 0 }
 }
 
 /** One player's progression, defaulted when they've earned nothing yet. */

@@ -1347,10 +1347,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare accounts',
+					title: 'REC BLUE accounts',
 					version: '1.0.0',
 					description: [
-						'Account reads, profile mutations and lookups for recflare, a private-server',
+						'Account reads, profile mutations and lookups for REC BLUE, a private-server',
 						'reimplementation of the Rec Room backend. Accounts live in the shared `recflare`',
 						'D1 database, whose `account` schema is owned by the `auth` worker.',
 					].join('\n'),

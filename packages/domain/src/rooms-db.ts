@@ -4438,6 +4438,52 @@ export async function getPlayerDormRoom(
 	return (await getPickedDormRoom(db, settings, accountId)) ?? getOrCreateDormRoom(db, accountId)
 }
 
+/**
+ * Renomme le dortoir provisionné d'un compte après un changement de pseudo : son nom
+ * porte le pseudo du propriétaire (`@<username>'s Dorm`), sinon il reste figé sur
+ * l'ancien — c'est ce qui a laissé un dortoir au pseudo de quelqu'un d'autre.
+ *
+ * Les instances en cours et la présence active portent une COPIE du nom, donc elles
+ * suivent dans le même lot. Le filtre `name LIKE '@%'` ne vise que les dortoirs : un nom
+ * de chambre saisi par un joueur ne peut pas commencer par `@` (voir validation.ts).
+ */
+export async function renameDormRoom(
+	db: D1Database,
+	accountId: number,
+	username: string
+): Promise<void> {
+	const name = `@${username}'s Dorm`
+	// Au mieux : un pseudo changé ne doit jamais échouer parce qu'un dortoir n'a pas pu
+	// suivre (base sans ces tables, dortoir absent). La mise à jour du compte, elle, est
+	// déjà écrite quand on arrive ici.
+	try {
+		await db.batch([
+			db
+				.prepare(
+					`UPDATE room SET data = json_set(data, '$.Name', ?2)
+				  WHERE creator_account_id = ?1 AND is_dorm = 1 AND name LIKE '@%'`
+				)
+				.bind(accountId, name),
+			db
+				.prepare(
+					`UPDATE room_instance SET data = json_set(data, '$.name', ?2)
+				  WHERE json_extract(data, '$.roomId') IN
+				        (SELECT room_id FROM room WHERE creator_account_id = ?1 AND is_dorm = 1)`
+				)
+				.bind(accountId, name),
+			db
+				.prepare(
+					`UPDATE presence SET data = json_set(data, '$.roomInstance.name', ?2)
+				  WHERE json_extract(data, '$.accountId') = ?1`
+				)
+				.bind(accountId, name),
+		])
+	} catch {
+		// Rien à faire : le dortoir sera renommé au prochain démarrage du serveur de jeu
+		// (getOrCreateDormRoom) ou par une reprise manuelle.
+	}
+}
+
 export async function getOrCreateDormRoom(db: D1Database, accountId: number): Promise<Room> {
 	const existing = await getDormRoom(db, accountId)
 	if (existing) return existing

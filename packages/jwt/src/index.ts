@@ -9,6 +9,7 @@ export {
 	validateStudioBuildValidationToken,
 	studioBuildValidationId,
 	generatePhotonAuthToken,
+	validatePhotonAuthToken,
 	generateIdentityAssertion,
 	validateIdentityAssertion,
 	IDENTITY_ASSERTION_TTL_SECONDS,

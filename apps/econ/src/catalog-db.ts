@@ -21,9 +21,12 @@ import type { CatalogKindValue, StoreListing } from './catalog-load'
  * {@link toCatalogAvatarItem}/{@link toCatalogSkin} rather than serving it raw: the client's
  * two DTOs share no key order and differ in what they omit.
  *
- * Where the rows come from: the served 2025 general store (`static/storefronts/sf3-2025.json`)
- * and `static/db/skins.json`, loaded by `runx catalog load`. A listed row's `catalog_id` is
- * its store `PurchasableItemId`.
+ * Where the rows come from: the served 2025 general store (`static/storefronts/sf3-2025.json`),
+ * the avatar items only the frozen 2023 one (`static/storefronts/sf3.json`) still sells, and
+ * `static/db/skins.json`, loaded by `runx catalog load`. A listed row's `catalog_id` is its
+ * store `PurchasableItemId` — the 2025 store's wherever both list the item, and a number from
+ * `LEGACY_AVATAR_ITEM_ID_BASE` up for the two 2023 outfits whose own number 2025 uses for a
+ * different item.
  *
  * The migration builds the TABLE ONLY — it holds no rows. The catalog changes as the game's
  * item list changes, and that is not a schema change: a migration per refresh would mean a
@@ -274,6 +277,33 @@ export async function getCatalogItemById(
 	return await db
 		.prepare('SELECT * FROM catalog WHERE catalog_id = ?1')
 		.bind(catalogId)
+		.first<CatalogRow>()
+}
+
+/**
+ * One catalog row by its display name, folded — the lookup a name-addressed grant needs.
+ *
+ * A REC BLUE bundle names its pieces instead of numbering them, because the 2023 and 2025
+ * stores number the same item differently and only the name travels between them. Resolving
+ * the name here rather than in one storefront file is what lets a bundle hand out an outfit
+ * only the 2023 store sells: the catalog is the union of both (see
+ * `legacyOnlyAvatarItemListings`).
+ *
+ * Optional `kind` narrows it, since one name can exist as more than one kind; the `ORDER BY`
+ * keeps the answer stable either way.
+ */
+export async function getCatalogItemByName(
+	db: D1Database,
+	friendlyName: string,
+	kind: CatalogKindValue | null = null
+): Promise<CatalogRow | null> {
+	return await db
+		.prepare(
+			`SELECT * FROM catalog
+			 WHERE lower(friendly_name) = ?1 AND (?2 IS NULL OR kind = ?2)
+			 ORDER BY kind LIMIT 1`
+		)
+		.bind(friendlyName.toLowerCase(), kind)
 		.first<CatalogRow>()
 }
 

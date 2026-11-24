@@ -17,6 +17,7 @@ import { validateAndGetAccountId } from '@repo/jwt'
 
 import { COACH_ACCOUNT_ID } from '../../api/src/custom-avatar-items-load'
 import { CatalogKind, UNSELLABLE_RARITIES } from '../../econ/src/catalog-load'
+import { CLIENT_KNOWN_SKIN_GUIDS } from '../../econ/src/equipment-skins'
 import { placeholderCuratedList, resolveCuratedList, serializeCuratedList } from './curated-lists'
 import {
 	ALGORITHMIC_LIST_PARAM,
@@ -362,11 +363,15 @@ const DEFAULT_STORE_ROW_RULE: StoreRowRule = { kind: CatalogKind.AvatarItem }
  * The number in each id is the `catalog_id`, which for a listed item IS its store
  * `PurchasableItemId` — `sf3-2025.json` and the `catalog` table are loaded from the same dump —
  * so one number resolves a row entity and a store item, with no second numbering between
- * them. Nothing may store one all the same: an unlisted row's number is a load-order
- * surrogate.
+ * them. The outfits the catalog also takes from the frozen 2023 store keep that store's
+ * number, which is a store item on its page (`sf3.json`) and a resolvable purchase on a
+ * newer build through the catalog. Nothing may store one all the same: an unlisted row's
+ * number is a load-order surrogate.
  *
  * Skins included: the served 2025 store lists every one (the game's own 99 plus the rest at
- * rarity 50, numbered from a million), so a `skinsitems` id resolves like any other.
+ * rarity 50, numbered from a million), so a `skinsitems` id resolves like any other — except
+ * the thirteen whose guid the client cannot draw at all, which every skin row filters out
+ * (see the `item_key` clause in {@link randomCatalogIds}).
  *
  * An empty result is served as an empty row rather than falling back to canned ids: the table
  * being empty means the catalog was never loaded (`runx catalog load`), and a fallback would
@@ -379,6 +384,17 @@ async function randomCatalogIds(c: Context<App>, rule: StoreRowRule): Promise<nu
 
 	const where = [`kind = ${bind(rule.kind)}`, 'catalog_id IS NOT NULL']
 	where.push(`rarity NOT IN (${UNSELLABLE_RARITIES.map((r) => bind(r)).join(', ')})`)
+
+	// Une skin que le client ne sait pas dessiner n'est pas une entité qu'une rangée peut offrir :
+	// il écrit `Failed to find skin <guid>` sur la tuile et n'affiche rien. `econ` écarte déjà ces
+	// treize-là de la boutique qu'il sert (`clientKnowsSkin`), mais le catalogue les porte toutes
+	// — d'où le même filtre ici, par id résolvable. Toutes les skins de la table `catalog` sont
+	// concernées, quel que soit le slug qui les demande.
+	if (rule.kind === CatalogKind.Skin) {
+		where.push(
+			`item_key IN (SELECT value FROM json_each(${bind(JSON.stringify(CLIENT_KNOWN_SKIN_GUIDS))}))`
+		)
+	}
 
 	if (rule.nameContains !== undefined && rule.nameContains.length > 0) {
 		// Lowered on both sides rather than leaning on LIKE, which folds case for ASCII only —
@@ -1042,10 +1058,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare lists',
+					title: 'REC BLUE lists',
 					version: '1.0.0',
 					description: [
-						'Curated and algorithmic lists for recflare, a private-server reimplementation of the',
+						'Curated and algorithmic lists for REC BLUE, a private-server reimplementation of the',
 						'Rec Room backend. A discovery page is built from these: the `discovery` worker says',
 						'which carousels a page has, and this worker says what is in them.',
 						'',

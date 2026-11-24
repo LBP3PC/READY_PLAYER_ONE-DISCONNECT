@@ -371,10 +371,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare leaderboard',
+					title: 'REC BLUE leaderboard',
 					version: '1.0.0',
 					description: [
-						'Leaderboards for recflare, a private-server reimplementation of the Rec Room',
+						'Leaderboards for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend — the boards a room keeps for the stats it tracks.',
 						'',
 						'One board per (room, stat channel): `CheckAndSetStat` stores the caller’s value on',

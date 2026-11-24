@@ -1,0 +1,1370 @@
+{
+    "wallTime": 76,
+    "cpuTime": 2,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "ba406197-f704-4ae5-8392-30aee522eb8c"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793793006131,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/sigs/REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "accept-language": "fr-FR",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a553662ffacc01bb-MAD",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "BestHTTP",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientAcceptEncoding": "gzip, identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 15,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 244457
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "accept-language",
+                    "Host",
+                    "Accept-Encoding",
+                    "Connection",
+                    "TE",
+                    "User-Agent",
+                    "Content-Length"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "oVUFnX0cO0oMiAZm7fCASyOBtpA=",
+                "tlsClientExtensionsSha1": "QuLhcOl4Cd+Gm2vbJppx1deMqDg=",
+                "tlsClientExtensionsSha1Le": "OeqdbFKhoRfuKqchhCX9lSmsRfs=",
+                "tlsClientHelloLength": "151",
+                "tlsClientRandom": "ZAxH0UnZk+udP8p1HC7L6ML0mgWSjf4vPJ45fUbrSIA=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "b6702d475e23d9348cb62e13444fc16c486cbf2f2ccd01f90b5b4712a24037db",
+                    "clientHandshake": "628e2e9e5514d35f973826798abaf79e3fe80c36c20a2bc22add2b334e42994a",
+                    "serverFinished": "e7ce2d26330442b7b09ee0fb294e450039f21352a7c66728ff7d26815070d2b8",
+                    "serverHandshake": "e3fe2222a65aaa7531f612549f9b308662529dbabdbf53c49dfa05eb0d1afb6c"
+                },
+                "tlsVersion": "TLSv1.2",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 404
+        }
+    }
+}
+{
+    "wallTime": 75,
+    "cpuTime": 6,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "ba406197-f704-4ae5-8392-30aee522eb8c"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793793377609,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/sigs/REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept": "*/*",
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a5536f41db94d0be-MAD",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "curl/8.22.0",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 231030
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "Host",
+                    "User-Agent",
+                    "Accept"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "AEAD-AES256-GCM-SHA384",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "kTkJ+HAwBvIuoPFncb1wEDLcgfg=",
+                "tlsClientExtensionsSha1": "p2XN7z/lcnmBD9Q+f8xSyG4x4VA=",
+                "tlsClientExtensionsSha1Le": "ydwLHTahJx17MvHnnvv2lsdgs/g=",
+                "tlsClientHelloLength": "461",
+                "tlsClientRandom": "szdAO9VoiAMkzkOtyCSWzmALg2ztyIuupkstlppXnV4=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "bddd8534f89cd4838d9123b7a84984098415d6a73157f255d1d463354f8cc97089a6e2280913de8c38fe12037138284c",
+                    "clientHandshake": "1a054dc50927ab7083c336a6cd8d54d0a9d1284a476fe55ecb9ee716dc9e40cfc80f1a801269aa11fab057c40c083e7c",
+                    "serverFinished": "e8547e43902c473711a4eca6c9f9676d7cc90b2099c16e67ccf1d0e6ec4f9891a2b395b8fa4404ea8a64bbd6c860002b",
+                    "serverHandshake": "ee71ce861a15cecb4f9ee0b979fba41f5237e50d5860a248bd92cdf1ce867dffd53cc35d769d94290205f07c48326018"
+                },
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 404
+        }
+    }
+}
+{
+    "wallTime": 12,
+    "cpuTime": 11,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "ba406197-f704-4ae5-8392-30aee522eb8c"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793793414240,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2a06:98c0:3600::103",
+                "cf-ray": "a5537026c8604f73-SEA",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "cf-worker": "cfone.cfdata.org",
+                "host": "cdn.recblue.workers.dev",
+                "x-forwarded-for": "2a06:98c0:3600::103",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Cloudflare, Inc.",
+                "asn": 13335,
+                "city": "New York City",
+                "clientAcceptEncoding": "identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 0,
+                "colo": "SEA",
+                "continent": "NA",
+                "country": "US",
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/2",
+                "isEUCountry": false,
+                "latitude": "40.71427",
+                "longitude": "-74.00597",
+                "metroCode": "501",
+                "postalCode": "10004",
+                "region": "New York",
+                "regionCode": "NY",
+                "requestHeaderNames": [
+                    ":authority",
+                    ":method",
+                    ":path",
+                    ":scheme",
+                    "accept",
+                    "cookie",
+                    "cf-access-client-id",
+                    "cf-access-client-secret",
+                    "content-type",
+                    "user-agent",
+                    "content-length",
+                    "accept-encoding"
+                ],
+                "requestPriority": "",
+                "timezone": "America/New_York",
+                "tlsCipher": "",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "",
+                "tlsClientExtensionsSha1": "",
+                "tlsClientExtensionsSha1Le": "",
+                "tlsClientHelloLength": "0",
+                "tlsClientRandom": "",
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 351,
+    "cpuTime": 5,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "ba406197-f704-4ae5-8392-30aee522eb8c"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793793424609,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/sigs/REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept": "*/*",
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55370678adc5dcd-MRS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "curl/8.22.0",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 259080
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "Host",
+                    "User-Agent",
+                    "Accept"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "AEAD-AES256-GCM-SHA384",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "kTkJ+HAwBvIuoPFncb1wEDLcgfg=",
+                "tlsClientExtensionsSha1": "p2XN7z/lcnmBD9Q+f8xSyG4x4VA=",
+                "tlsClientExtensionsSha1Le": "ydwLHTahJx17MvHnnvv2lsdgs/g=",
+                "tlsClientHelloLength": "461",
+                "tlsClientRandom": "DgNoeAiPpHq25GMEJJiUaf6C4G3JGpU1h6YZ5GXQue4=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "569f531aa38acb97b95aa8762bf706d2f467997b4e0d63f96a2e934d35e6f32f0054abc54969ec055b56d58e02b2ea92",
+                    "clientHandshake": "51b36dab6bcbcec66dfba372cc9f819bcb78bab8078be2a48d3daf1eda618ed28931d9cac02585f6b061f1901e619c8d",
+                    "serverFinished": "e3b0b13bad6a5c7d03b126dabc6e007c38ebba3474d729d8a6c7a8e9d2f50ec0bdc3462e5ef5daffc5fc8bd1cd73231c",
+                    "serverHandshake": "bb33973902b228b7ee0f29e7668954e3a987038fd1d24b3fcf78a39cf0099933d6335fa1267bf9ee2afca90fa1b93b39"
+                },
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 404
+        }
+    }
+}
+{
+    "wallTime": 90,
+    "cpuTime": 8,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+        {
+            "message": [
+                "sigs stub",
+                {
+                    "name": "whatever-123"
+                }
+            ],
+            "level": "log",
+            "timestamp": 1793793537413
+        }
+    ],
+    "eventTimestamp": 1793793537256,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/sigs/whatever-123",
+            "method": "GET",
+            "headers": {
+                "accept": "*/*",
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a5537327ad53ebb0-CDG",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "curl/8.22.0",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 216882
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "Host",
+                    "User-Agent",
+                    "Accept"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "AEAD-AES256-GCM-SHA384",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "kTkJ+HAwBvIuoPFncb1wEDLcgfg=",
+                "tlsClientExtensionsSha1": "p2XN7z/lcnmBD9Q+f8xSyG4x4VA=",
+                "tlsClientExtensionsSha1Le": "ydwLHTahJx17MvHnnvv2lsdgs/g=",
+                "tlsClientHelloLength": "461",
+                "tlsClientRandom": "LuPIDoCiv75k+WUGAjS+9qOV/HRQTp3AVxQNPAMxy9s=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "44ea79023147e6171f40eba8d68d1cd8cd0df4748794f282f26d9f2c93714c5cd6290f99aa89aa5e157e336b2a17df65",
+                    "clientHandshake": "234677786f5e30001a371bab68591fa647aa85a5065a2fb1cae4ea3d8038be39a7756a911dfedf296ac0b8538ee3c146",
+                    "serverFinished": "8a93a5696897e20d26a6a8e41ec943d642d38182b273d5a32f4d5819c1d2eef2881743437224b7057ee85a3f7aba26cb",
+                    "serverHandshake": "1cb947f9988e05f4256e2907cc42daf1641cdedf3f8a83e78c5848d430837c75427cbd3bec09f784cd65d1d1198825a8"
+                },
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 130,
+    "cpuTime": 5,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+        {
+            "message": [
+                "sigs stub",
+                {
+                    "name": "zzz"
+                }
+            ],
+            "level": "log",
+            "timestamp": 1793793537754
+        }
+    ],
+    "eventTimestamp": 1793793537572,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/sigs/zzz",
+            "method": "GET",
+            "headers": {
+                "accept": "*/*",
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55373299a75b6bc-MRS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "curl/8.22.0",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 15,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 262059
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "Host",
+                    "User-Agent",
+                    "Accept"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "AEAD-AES256-GCM-SHA384",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "kTkJ+HAwBvIuoPFncb1wEDLcgfg=",
+                "tlsClientExtensionsSha1": "p2XN7z/lcnmBD9Q+f8xSyG4x4VA=",
+                "tlsClientExtensionsSha1Le": "ydwLHTahJx17MvHnnvv2lsdgs/g=",
+                "tlsClientHelloLength": "461",
+                "tlsClientRandom": "q0SQK0krWZEVyASBnwA+vN9FQkPSaVNHrhMGppvaEI0=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "ab6e30c0930f3f0034b454da46dabb87414635d21690db4c29d6ea8ffb6b2aa2f965f7ca0f2743060f33322ac5040444",
+                    "clientHandshake": "a515bb36f330b1566ddc62bade7e7256afc94f1280ca47a5bd4fcf839ddef0b52cd0f8fe1c59aafbcdde1bc4967c5993",
+                    "serverFinished": "ed9efa4d75e4fcb0b301cb6a2e5a0c2131e14917555181eaad785a8def0aebc131c5cc83f936570ea1fdd70e341e0a71",
+                    "serverHandshake": "7a9b9a18ed27a1e8dfe2169cfeef6d6dfb2935898e04b8f952a3f3774ef0d64a3fd92313f18baf0bef7cbc5282e8873b"
+                },
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 4,
+    "cpuTime": 4,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793793537937,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/",
+            "method": "GET",
+            "headers": {
+                "accept": "*/*",
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a553732bdc6e98a1-MRS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "curl/8.22.0",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 248886
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "Host",
+                    "User-Agent",
+                    "Accept"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "AEAD-AES256-GCM-SHA384",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "kTkJ+HAwBvIuoPFncb1wEDLcgfg=",
+                "tlsClientExtensionsSha1": "p2XN7z/lcnmBD9Q+f8xSyG4x4VA=",
+                "tlsClientExtensionsSha1Le": "ydwLHTahJx17MvHnnvv2lsdgs/g=",
+                "tlsClientHelloLength": "461",
+                "tlsClientRandom": "opiZMZL0/6ePLReQm8b1aLZbTzfY3Tv4imkmzkaiin8=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "3639a2cfdb740245c58238f433516b939387ce6213f3a772421b99daaf9915805776eab25069daafb290f9e0f8a52d38",
+                    "clientHandshake": "73319604ff4e8fca2183a4883820ef11b62896323b0b22c8c7c040a812fc8e744147e64c34ff0548e309fa3e2ea12c4b",
+                    "serverFinished": "53c885466cdefcfc1048fd92cbd9b910b60846af79112ff925aeeaff849ecab769fb11005162a14bca59fbc67c966c6a",
+                    "serverHandshake": "4bedf4a84601d4ddf847f4091a39f3fcea393848e7089b8ee4c840c402da4d5a4f5b16824335d7d8afceeb0c43ec14c9"
+                },
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 5,
+    "cpuTime": 5,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793793538162,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/config/LoadingScreenTipData",
+            "method": "GET",
+            "headers": {
+                "accept": "*/*",
+                "accept-encoding": "gzip, br",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a553732d3a886f0d-MAD",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "curl/8.22.0",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 245827
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "Host",
+                    "User-Agent",
+                    "Accept"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "AEAD-AES256-GCM-SHA384",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "kTkJ+HAwBvIuoPFncb1wEDLcgfg=",
+                "tlsClientExtensionsSha1": "p2XN7z/lcnmBD9Q+f8xSyG4x4VA=",
+                "tlsClientExtensionsSha1Le": "ydwLHTahJx17MvHnnvv2lsdgs/g=",
+                "tlsClientHelloLength": "461",
+                "tlsClientRandom": "jDRRIXWrQDdovU+iZRGlD7gMXUhkuP7mX6Sbw2iLlZ4=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "a13cd51531eed36bacd6ee6542a0e7abe17e6ea511e8e293ddee0f001dc2e393116d0df3fa6e4017d63065c373fbb195",
+                    "clientHandshake": "2cd18d22f5c32074fbf2a42d9ab62a251eb855202adcce03407f57a4b0138966f403332db9f2ee2cca93c2e5ccfa0680",
+                    "serverFinished": "2dbff02ed64bff355d2d3ddd3a61d0ff874bbf9435d5ba224b8d696a250175465cd141efc3d7c2168a8e4444d2169745",
+                    "serverHandshake": "cd172e9d98b3b13793749fb8dbf5a2ad974dc4ee215996571a57cc3734c50896ba728e68ee1c401984565d5ebe3c94bd"
+                },
+                "tlsVersion": "TLSv1.3",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 63,
+    "cpuTime": 2,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [
+        {
+            "message": [
+                "sigs stub",
+                {
+                    "name": "dcfe17c0-7c51-49e8-ae74-691fc5bfc0ea"
+                }
+            ],
+            "level": "log",
+            "timestamp": 1793793634430
+        }
+    ],
+    "eventTimestamp": 1793793634370,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/sigs/REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "accept-language": "fr-FR",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55375867fd60210-MRS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "BestHTTP",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientAcceptEncoding": "gzip, identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 15,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 238680
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "accept-language",
+                    "Host",
+                    "Accept-Encoding",
+                    "Connection",
+                    "TE",
+                    "User-Agent",
+                    "Content-Length"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "oVUFnX0cO0oMiAZm7fCASyOBtpA=",
+                "tlsClientExtensionsSha1": "QuLhcOl4Cd+Gm2vbJppx1deMqDg=",
+                "tlsClientExtensionsSha1Le": "OeqdbFKhoRfuKqchhCX9lSmsRfs=",
+                "tlsClientHelloLength": "151",
+                "tlsClientRandom": "kozDkfJ1LlpTJ7QlZS6xxhfOAT3WjTnyM/GZaGimTfk=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "6a8eee8c90567e954bb14243f67bc9a3d37ef8a518fb3bd891b3423e03ea330b",
+                    "clientHandshake": "e038dc8cb65ed4568584d785be918071a18c297b33c831efa66f2ba8a6c9aad0",
+                    "serverFinished": "96f135565f92bef615a2186f428baaca01428f6f34bff5b6ad346c8d22d4423f",
+                    "serverHandshake": "35f6d98e33d2d6d2635dd58481000a9e8dba958a6ce8de2480bf7dc38ec3d4f7"
+                },
+                "tlsVersion": "TLSv1.2",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+[33m▲ [43;33m[[43;30mWARNING[43;33m][0m [1mTail connection lost. Reconnecting (attempt 1 of 5) in 1s...[0m
+
+
+{
+    "wallTime": 133,
+    "cpuTime": 5,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793803476284,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/room/2026-11-04%REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "accept-language": "fr-FR",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55465ce7af8463a-AMS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "BestHTTP",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientAcceptEncoding": "gzip, identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 250768
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "accept-language",
+                    "Host",
+                    "Accept-Encoding",
+                    "Connection",
+                    "TE",
+                    "User-Agent",
+                    "Content-Length"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "oVUFnX0cO0oMiAZm7fCASyOBtpA=",
+                "tlsClientExtensionsSha1": "QuLhcOl4Cd+Gm2vbJppx1deMqDg=",
+                "tlsClientExtensionsSha1Le": "OeqdbFKhoRfuKqchhCX9lSmsRfs=",
+                "tlsClientHelloLength": "151",
+                "tlsClientRandom": "mCkEUcgJnWD19him6hT2bvn6bRdnl8CzrGjCqJ7k69M=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "ce011739c9984f1f12e3ddc806fb975fceca0fc65f86d4e81fb8c3b41eef520f",
+                    "clientHandshake": "bf12dfcf9dda0ff5c3d4844831573eb1426e3cafa85742ce4318fa8a494e98d8",
+                    "serverFinished": "f2ee9906054369ff5f06b24eaab3bf82026aaccbfbfb1378e87f0c38627b6153",
+                    "serverHandshake": "265b094c0befc07ea7ea84e6b2dcc32c9d2c40c36d5b665340c76c949ad0e0bf"
+                },
+                "tlsVersion": "TLSv1.2",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 134,
+    "cpuTime": 1,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793803476298,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/room/2026-11-04%REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "accept-language": "fr-FR",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55465ce78fcbb57-AMS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "BestHTTP",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientAcceptEncoding": "gzip, identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 16,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 261907
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "accept-language",
+                    "Host",
+                    "Accept-Encoding",
+                    "Connection",
+                    "TE",
+                    "User-Agent",
+                    "Content-Length"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "oVUFnX0cO0oMiAZm7fCASyOBtpA=",
+                "tlsClientExtensionsSha1": "QuLhcOl4Cd+Gm2vbJppx1deMqDg=",
+                "tlsClientExtensionsSha1Le": "OeqdbFKhoRfuKqchhCX9lSmsRfs=",
+                "tlsClientHelloLength": "151",
+                "tlsClientRandom": "48hLiXR0cLcNM4NzHkFOP8jCpBfikedv73xlzlSQI8E=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "ee365f3c7d5e8d0fa8fb4d5b7f6a91be198add9f1e72c47aa034b615f09fa466",
+                    "clientHandshake": "514895c8090bce36798118c67efd517bdaa2ce72dd93b5ac024c5ba608f51b1e",
+                    "serverFinished": "fec6a7980bb0386f41fae7169026a31a36081b574b7a79c5f216ff43df5996d4",
+                    "serverHandshake": "8df78ec665d483060f92506c15d4a52f7a2a643a61f90ed855f4dd061eb2defa"
+                },
+                "tlsVersion": "TLSv1.2",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 155,
+    "cpuTime": 9,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793803622524,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/room/2026-11-04%REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "accept-language": "fr-FR",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55469607b9ad13a-CDG",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "BestHTTP",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientAcceptEncoding": "gzip, identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 15,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 278004
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "accept-language",
+                    "Host",
+                    "Accept-Encoding",
+                    "Connection",
+                    "TE",
+                    "User-Agent",
+                    "Content-Length"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "oVUFnX0cO0oMiAZm7fCASyOBtpA=",
+                "tlsClientExtensionsSha1": "QuLhcOl4Cd+Gm2vbJppx1deMqDg=",
+                "tlsClientExtensionsSha1Le": "OeqdbFKhoRfuKqchhCX9lSmsRfs=",
+                "tlsClientHelloLength": "151",
+                "tlsClientRandom": "zAWSBxp61kMdkMDDpiVLfLHieZV2sfADIbhvdu1hwzk=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "5b49ce1ffa4147b909836b2d6ddf868dce2c370c72b710069e8c7b6b2c803b0e",
+                    "clientHandshake": "9f0948a2e0538661fcfe60456647c2fb995c73199a2bbb5ac0b4f3b3bd881783",
+                    "serverFinished": "8e29c11c0be1c99d12efa3b220068f7bdd2790ebc37e1334240cca187401ae2e",
+                    "serverHandshake": "fd031c760c46aade119dded3edd883a152f4a04530a90268a738b0a4ac80eecf"
+                },
+                "tlsVersion": "TLSv1.2",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+{
+    "wallTime": 212,
+    "cpuTime": 10,
+    "truncated": false,
+    "executionModel": "stateless",
+    "outcome": "ok",
+    "scriptVersion": {
+        "id": "720f7601-7a8c-4d35-a905-20570a8dc9b2"
+    },
+    "scriptName": "cdn",
+    "diagnosticsChannelEvents": [],
+    "exceptions": [],
+    "logs": [],
+    "eventTimestamp": 1793803622537,
+    "event": {
+        "request": {
+            "url": "https://cdn.recblue.workers.dev/room/2026-11-04%REDACTED",
+            "method": "GET",
+            "headers": {
+                "accept-encoding": "gzip, br",
+                "accept-language": "fr-FR",
+                "cf-connecting-ip": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "cf-ray": "a55469609b297926-AMS",
+                "cf-visitor": "{\"scheme\":\"https\"}",
+                "host": "cdn.recblue.workers.dev",
+                "user-agent": "BestHTTP",
+                "x-forwarded-for": "2001:861:5a00:1200:a9c9:8bf7:3a38:fc17",
+                "x-forwarded-proto": "https"
+            },
+            "cf": {
+                "asOrganization": "Bouygues Telecom SA",
+                "asn": 5410,
+                "city": "Épinal",
+                "clientAcceptEncoding": "gzip, identity",
+                "clientQuicRtt": 0,
+                "clientTcpRtt": 15,
+                "colo": "CDG",
+                "continent": "EU",
+                "country": "FR",
+                "edgeL4": {
+                    "deliveryRate": 236083
+                },
+                "edgeRequestKeepAliveStatus": 1,
+                "httpProtocol": "HTTP/1.1",
+                "isEUCountry": "1",
+                "latitude": "48.18324",
+                "longitude": "6.45304",
+                "postalCode": "88000",
+                "region": "Grand Est",
+                "regionCode": "GES",
+                "requestHeaderNames": [
+                    "accept-language",
+                    "Host",
+                    "Accept-Encoding",
+                    "Connection",
+                    "TE",
+                    "User-Agent",
+                    "Content-Length"
+                ],
+                "requestPriority": "",
+                "timezone": "Europe/Paris",
+                "tlsCipher": "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "tlsClientAuth": {
+                    "certChainRFC9440": "",
+                    "certChainRFC9440TooLarge": false,
+                    "certFingerprintSHA1": "",
+                    "certFingerprintSHA256": "",
+                    "certIssuerDN": "",
+                    "certIssuerDNLegacy": "",
+                    "certIssuerDNRFC2253": "",
+                    "certIssuerSKI": "",
+                    "certIssuerSerial": "",
+                    "certNotAfter": "",
+                    "certNotBefore": "",
+                    "certPresented": "0",
+                    "certRFC9440": "",
+                    "certRFC9440TooLarge": false,
+                    "certRevoked": "0",
+                    "certSKI": "",
+                    "certSerial": "",
+                    "certSubjectDN": "",
+                    "certSubjectDNLegacy": "",
+                    "certSubjectDNRFC2253": "",
+                    "certVerified": "NONE"
+                },
+                "tlsClientCiphersSha1": "oVUFnX0cO0oMiAZm7fCASyOBtpA=",
+                "tlsClientExtensionsSha1": "QuLhcOl4Cd+Gm2vbJppx1deMqDg=",
+                "tlsClientExtensionsSha1Le": "OeqdbFKhoRfuKqchhCX9lSmsRfs=",
+                "tlsClientHelloLength": "151",
+                "tlsClientRandom": "2ayrn2b6hzpUu6A28sawbSS8nNgFFjAglby0W6ZuarQ=",
+                "tlsExportedAuthenticator": {
+                    "clientFinished": "56df04e011ced332d37801dcd90bb4807e8b308c7eab397ef65c4a864773686c",
+                    "clientHandshake": "c44069c02d2eaf5965529f2d8238d8aa1fe7995ca7d0fa8d2a9f73d44eb2c48e",
+                    "serverFinished": "70ce3afe3f801b26abdd4fab73443cc381549f54106be77d0061489cb379d4ba",
+                    "serverHandshake": "7ca92e777b62ab7b954d282458654216e3ec72ef9d056990dd0c4017b0517aa5"
+                },
+                "tlsVersion": "TLSv1.2",
+                "verifiedBotCategory": ""
+            }
+        },
+        "response": {
+            "status": 200
+        }
+    }
+}
+[33m▲ [43;33m[[43;30mWARNING[43;33m][0m [1mTail connection lost. Reconnecting (attempt 1 of 5) in 1s...[0m
+
+

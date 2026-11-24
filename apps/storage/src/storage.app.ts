@@ -412,10 +412,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare storage',
+					title: 'REC BLUE storage',
 					version: '1.0.0',
 					description: [
-						'File uploads for recflare, a private-server reimplementation of the Rec Room',
+						'File uploads for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend. The client posts room saves, holotars, images, videos, inventions and',
 						'room metadata here; each lands in the shared CDN R2 bucket under a folder chosen',
 						'by its `FileType`, and the `cdn` worker serves them back from the same bucket.',

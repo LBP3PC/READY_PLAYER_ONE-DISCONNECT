@@ -30,3 +30,14 @@ const SHORT_ID = /^[A-Za-z0-9_-]{19,28}$/
 export function clientKnowsSkin(guid: string): boolean {
 	return TABLE.has(guid) && (GUID.test(guid) || SHORT_ID.test(guid))
 }
+
+/**
+ * Les ids que {@link clientKnowsSkin} accepte, dans l'ordre de la table — pour un `IN` SQL.
+ *
+ * Un worker qui lit les skins depuis la table `catalog` n'a pas de colonne « résolvable » : il
+ * doit donc exclure par id. Cette liste est `skins.json` réduite aux ids bien formés, c'est-à-dire
+ * exactement ce que `clientKnowsSkin` reconnaît, pour que les deux lectures ne divergent pas.
+ */
+export const CLIENT_KNOWN_SKIN_GUIDS: readonly string[] = [...TABLE].filter(
+	(guid) => GUID.test(guid) || SHORT_ID.test(guid)
+)

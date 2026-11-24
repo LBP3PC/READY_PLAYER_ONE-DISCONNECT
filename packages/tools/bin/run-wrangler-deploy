@@ -198,7 +198,29 @@ EXTRA_VARS=$(recflare_vars)
 MINIFY="--minify"
 [ -n "$IS_VITE" ] && MINIFY=""
 
-# Deploy with wrangler using the extracted values as binding variables
+# Deploy with wrangler using the extracted values as binding variables.
+# SITE_BRIDGE_TOKEN is managed as a Worker secret, not passed as a plain-text var.
+# RECFLARE_WORKERS_DEV=1 deploys onto the account's free *.workers.dev hostnames instead of
+# a custom domain (no zone needed). The worker name is the subdomain, so the client still
+# reaches <subdomain>.<account>.workers.dev — set RECFLARE_DOMAIN to <account>.workers.dev.
+# recblue.net and www.recblue.net are served by the REC BLUE site in `hosting/`, which
+# deploys by hand as the worker `www`. `apps/www` is the RecFlare front-end: it used to
+# deploy under that same name, which put its SPA on the live domain and took the site
+# down. It now deploys as its own worker and gets NO custom domain — it publishes on
+# <worker>.<account>.workers.dev, so it can be looked at without touching recblue.net.
+DOMAINS="$HOST"
+if [ "$DIR" = "www" ]; then
+	DOMAINS=""
+	echo "note: $NAME publishes to workers.dev only — recblue.net is served by hosting/ (worker www)"
+fi
+[ "${RECFLARE_WORKERS_DEV:-0}" = "1" ] && DOMAINS=""
+# $DOMAIN_FLAGS is a flag list to word-split on purpose, like $EXTRA_VARS above.
+DOMAIN_FLAGS=""
+for _dom in $DOMAINS; do
+	DOMAIN_FLAGS="$DOMAIN_FLAGS --domain $_dom"
+done
+unset _dom
+
 echo "Deploying worker $NAME version $VERSION to $HOST"
 # $EXTRA_VARS is intentionally unquoted — it's a flag list to word-split, and no knob value
 # contains whitespace (see recflare_vars), so there's nothing to split on inside a value.
@@ -209,6 +231,45 @@ wrangler deploy \
 	--var DOMAIN:"$DOMAIN" \
 	--var SUBDOMAINS:"$SUBDOMAINS_JSON" \
 	$EXTRA_VARS \
-	--domain "$HOST" \
+	$DOMAIN_FLAGS \
 	$MINIFY \
 	"$@"
+
+# Post-deploy check: every attached domain must answer, or the deploy only half-landed
+# while the console still reports success (the dropped-apex outage above). Bounded
+# retries — trusting the route attachment alone is what missed it the first time — then
+# a loud nonzero exit: the deploy DID happen, but the operator must know verification
+# did not, so they don't close the terminal on a green-looking log.
+# www is a web site: its root must answer 200. Every other worker is an API with
+# no root route, so a 404 on / is its healthy answer (api, auth, clubs, econ,
+# match, ... all answer 404 there; requiring 200 failed their deploys after a
+# successful rollout). Anything else — timeout (000), 5xx — is still a failure.
+case "$DIR" in
+    www) _want="200" ;;
+    *)   _want="200 404" ;;
+esac
+if [ -n "$DOMAINS" ] && command -v curl >/dev/null 2>&1; then
+	_verify_status=0
+	for _dom in $DOMAINS; do
+		_code=000
+		for _try in 1 2 3 4 5 6; do
+			_code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' "https://$_dom/" 2>/dev/null || echo 000)
+			case " $_want " in *" $_code "*) break;; esac
+			sleep 5
+		done
+		case " $_want " in
+		*" $_code "*)
+			echo "   verify: https://$_dom/ -> $_code"
+			;;
+		*)
+			echo "error: https://$_dom/ did not answer $_want after ~30s (last: $_code) — the deploy landed but the domain is not serving; the apex custom domain can take ~1 min to provision, check the worker's triggers in the dashboard" >&2
+			_verify_status=1
+			;;
+	esac
+	done
+	unset _dom _code _try
+	if [ "$_verify_status" != "0" ]; then
+		echo "error: post-deploy verification failed — the worker was deployed, one of its domains is not serving" >&2
+		exit "$_verify_status"
+	fi
+fi

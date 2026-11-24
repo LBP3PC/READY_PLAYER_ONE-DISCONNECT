@@ -10,7 +10,9 @@ import {
 	getOnlinePlayerIds,
 	getPlayerIdsInRoom,
 	getPresences,
+	MAX_LEVEL,
 	movePlayerToDorm,
+	setProgressionLevel,
 	updateAccount,
 	writeAuditLog,
 } from '@repo/domain'
@@ -595,10 +597,10 @@ export const DEFAULT_MAX_TOKEN_GIFT = 10_000
 
 /**
  * The most XP one gift can carry when the operator's `MAX_XP_GIFT` is unset — a typo guard,
- * as {@link DEFAULT_MAX_TOKEN_GIFT} is. Kept small for now: enough to cross the first few
- * levels, where every level to the top costs 15,090 in all (level 1 to 50).
+ * as {@link DEFAULT_MAX_TOKEN_GIFT} is. Large enough to cross many levels at once (a level
+ * above 41 costs 1080 XP), small enough that a stray digit still reads as a mistake.
  */
-export const DEFAULT_MAX_XP_GIFT = 100
+export const DEFAULT_MAX_XP_GIFT = 100_000
 
 /**
  * The most a token DROP — the gift to everyone online at once — can carry per player. Fixed
@@ -1278,6 +1280,62 @@ export async function giftXpHandler(c: Context<App>) {
 		levelsGained,
 		giftId: gift.id,
 	})
+}
+
+/**
+ * Put a player AT a level, with no gift and no arithmetic: the operator's direct set, for a
+ * profile whose level has to be a given number rather than one earned. Distinct from
+ * `giftXpHandler`, which adds XP and levels along the ladder — this one jumps wherever it is
+ * asked, down as well as up, and pays no level-up reward on the way (nothing was earned).
+ *
+ * The player's client learns about it from the same frame a level-up arrives in, so the
+ * profile updates without a relogin; a client that is not connected simply reads the row
+ * next time it asks.
+ */
+export async function setLevelHandler(c: Context<App>) {
+	const playerId = playerIdParam(c)
+	if (playerId === null) return c.json({ error: 'A numeric player id is required' }, 400)
+
+	const body = (await c.req.json().catch(() => ({}))) as { level?: unknown }
+	const level = Number(body.level)
+	if (!Number.isInteger(level) || level < 1 || level > MAX_LEVEL) {
+		return c.json({ error: `Enter a whole level between 1 and ${MAX_LEVEL}` }, 400)
+	}
+	if ((await getAccount(c.env.DB, playerId)) === null) {
+		return c.json({ error: 'No such player' }, 404)
+	}
+
+	const progression = await setProgressionLevel(c.env.DB, playerId, level)
+
+	await recordPlayerAudit(c, 'set_level', {
+		playerId,
+		level: progression.Level,
+		xp: progression.XP,
+	})
+	logger.info('staff set a player level', {
+		moderatorId: staffId(c),
+		playerId,
+		level: progression.Level,
+	})
+
+	try {
+		await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
+			playerId,
+			NotificationType.PlayerProgressionLevelUpdate,
+			{
+				PlayerId: progression.PlayerId,
+				Level: progression.Level,
+				XP: progression.XP,
+			} satisfies PlayerProgressionLevelPayload
+		)
+	} catch (err) {
+		logger.error('failed to push a staff level set', {
+			playerId,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+
+	return c.json({ playerId, level: progression.Level, xp: progression.XP })
 }
 
 /**

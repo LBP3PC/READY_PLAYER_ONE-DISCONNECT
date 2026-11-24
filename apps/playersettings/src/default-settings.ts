@@ -15,6 +15,10 @@ export const DEFAULT_SETTINGS: Array<{ Key: string; Value: string }> = [
 	{ Key: 'FIRST_TIME_IN_FLAGS', Value: '0' },
 	{ Key: 'ShowNames', Value: 'True' },
 	{ Key: 'ShowOwnNames', Value: 'True' },
+	// The plate over your OWN head is gated separately by the third-person toggle: the mirror
+	// is a third-person view, so with this absent the player sees everyone's name except
+	// their own reflection. Stored maps predate it, hence the top-up on read.
+	{ Key: 'ShowOwnNameInThirdPerson', Value: 'True' },
 ]
 
 /**

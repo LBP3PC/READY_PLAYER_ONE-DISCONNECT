@@ -3075,6 +3075,38 @@ describe('auth-gated endpoints', () => {
 		expect(hb.roomInstance?.name).toBe("@Player9's Dorm")
 	})
 
+	test('a dorm provisioned with a bare name is named `@<name>’s Dorm`, never `^`', async () => {
+		// Dorms minted before the `@<username>’s Dorm` naming kept the bare account name, and
+		// a `^`-prefixed instance name is a REAL room’s marker: the 2023 client refused the
+		// dorm when its owner came back to it from another room — "Failed to load room!
+		// Unknown error loading room (Code 8700)".
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 98_100,
+					Name: 'LegacyDorm',
+					IsDorm: true,
+					Accessibility: 2,
+					CreatorAccountId: 88,
+					SubRooms: [
+						{
+							SubRoomId: 964,
+							UnitySceneId: '76d98498-60a1-430c-ab76-b54a29b7a163',
+							MaxPlayers: 4,
+						},
+					],
+				})
+			)
+			.run()
+
+		const headers = await bearer('88')
+		const res = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, { method: 'POST', headers })
+		).json()) as { roomInstance: { name: string; roomId: number } | null }
+		expect(res.roomInstance?.roomId).toBe(98_100)
+		expect(res.roomInstance?.name).toBe("@LegacyDorm's Dorm")
+	})
+
 	test('player/logout clears presence and frees the instance the player was in', async () => {
 		// Fill SoloRoom (cap 1) so its instance is full, then log out.
 		const solo = await matchmakeInto('5', '960')

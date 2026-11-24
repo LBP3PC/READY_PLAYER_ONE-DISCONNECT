@@ -1,7 +1,11 @@
 import { Command } from '@commander-js/extra-typings'
 import Table from 'cli-table3'
 
-import { buildCatalogLoad, CATALOG_INSERT_COLUMNS } from '../../../../apps/econ/src/catalog-load'
+import {
+	buildCatalogLoad,
+	CATALOG_INSERT_COLUMNS,
+	legacyOnlyAvatarItemListings,
+} from '../../../../apps/econ/src/catalog-load'
 import { execSql, execSqlFile, resolveRemote, target } from '../d1'
 import { getRepoRoot } from '../path'
 
@@ -41,6 +45,20 @@ const OWNER = 'econ'
  * Written by `runx storefront build` from {@link STORE_DUMP} and {@link SKINS}.
  */
 export const STOREFRONT_FILE = 'apps/econ/static/storefronts/sf3-2025.json'
+/**
+ * The 2023 general store — the file a build up to `LEGACY_CLIENT_BUILD` is served, frozen.
+ *
+ * Read by the loader for the avatar items the 2025 store no longer sells: the catalog is what
+ * fills the store's clothing rows and what a gift's item name resolves against, and both were
+ * blind to the 710 outfits only this page lists. See `legacyOnlyAvatarItemListings`.
+ */
+export const LEGACY_STOREFRONT_FILE = 'apps/econ/static/storefronts/sf3.json'
+/**
+ * Where the other served storefront pages live (`sf1`, `sf2`, `sf100`, `sf400`, …): the Rec
+ * Center, the laser tag and event shops. Read for the outfits they sell and the general store
+ * does not — see {@link readListings}.
+ */
+export const STOREFRONTS_DIR = 'apps/econ/static/storefronts'
 /**
  * The 2025 general store as the live game served it, one storefront page dumped verbatim. Kept
  * for reference and as the generator's input; nothing serves or loads it directly.
@@ -94,9 +112,33 @@ export async function readStorefrontPage(relPath: string): Promise<StorefrontDum
 	return parsed as StorefrontDump
 }
 
-/** The served store's listings — the only thing the loader reads. */
+/**
+ * What the loader reads: the served 2025 store, then every other served page for the outfits it
+ * does not sell.
+ *
+ * The 2025 page is the store a modern client browses, so it wins wherever both list an item. The
+ * rest are read for their AVATAR ITEMS alone (see {@link legacyOnlyAvatarItemListings}): the
+ * general store is not the only place an outfit is sold — the Rec Center shop (`sf1`) carries
+ * the laser tag and RECS shirts, and the event pages carry their own — and an outfit that no
+ * served page but sf1 lists was invisible to the clothing rows and to a gift's by-name lookup
+ * alike. Non-avatar listings (skins, consumables, boxes) stay the 2025 store's business.
+ *
+ * Files are read in NAME ORDER so the renumbering of a colliding id is stable from run to run;
+ * a file that is not a storefront page (`rec-blue-*.json` are bare item lists) is skipped.
+ */
 export async function readListings(): Promise<StoreListing[]> {
-	return (await readStorefrontPage(STOREFRONT_FILE)).StoreItems
+	const modern = (await readStorefrontPage(STOREFRONT_FILE)).StoreItems
+	const names = (await fs.readdir(path.join(getRepoRoot(), STOREFRONTS_DIR)))
+		.filter((name) => name.endsWith('.json') && name !== path.basename(STOREFRONT_FILE))
+		.sort()
+	const legacy: StoreListing[] = []
+	for (const name of names) {
+		const relPath = `${STOREFRONTS_DIR}/${name}`
+		const parsed = await readJson(relPath)
+		if (!Array.isArray((parsed as { StoreItems?: unknown } | null)?.StoreItems)) continue
+		legacy.push(...(parsed as StorefrontDump).StoreItems)
+	}
+	return [...modern, ...legacyOnlyAvatarItemListings(modern, legacy)]
 }
 
 /** The skin capture, for the generator: the skins the store never listed. */
@@ -314,7 +356,9 @@ const load = new Command('load')
 
 		// Written to a temp file rather than passed as `--command`: a multi-megabyte argv is not
 		// something to rely on, and `--file` is the path wrangler batches for us.
-		const file = path.join(os.tmpdir(), `recflare-catalog-${Date.now()}.sql`)
+		// Forward slashes only: the path travels through Bun's shell into wrangler's argv, where
+		// the `\r` of `...\Temp\recflare-...` is read as an escape and the file cannot be found.
+		const file = `${os.tmpdir().replaceAll('\\', '/')}/recflare-catalog-${Date.now()}.sql`
 		await fs.writeFile(file, sql)
 		try {
 			await execSqlFile(file, remote, OWNER)

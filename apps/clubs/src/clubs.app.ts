@@ -1819,10 +1819,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare clubs',
+					title: 'REC BLUE clubs',
 					version: '1.0.0',
 					description: [
-						'Club endpoints for recflare, a private-server reimplementation of the Rec Room',
+						'Club endpoints for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend. The client calls these on the `clubs` host: club creation and editing,',
 						'membership (join / ask-to-join / leave, with the ban and pending tiers),',
 						'search, announcements, the club gallery and clubhouse room, and each player’s home',

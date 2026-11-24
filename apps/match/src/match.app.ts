@@ -1252,8 +1252,20 @@ function instanceFieldsFromRoom(room: Room, subRoomId?: number) {
 	// Room instance names are prefixed with `^` so the client resolves the instance
 	// (without it the new scene won't load). Personal dorms are the exception: they
 	// carry the owner prefix `@<user>'s Dorm` and must NOT also get a `^`.
+	//
+	// A dorm PROVISIONED before that naming carried the bare account name, so it would be
+	// stamped `^<name>` — and the client refuses a dorm instance named that way when the
+	// owner comes back to it from another room: "Failed to load room! Unknown error
+	// loading room (Code 8700)". They get the `@<name>'s Dorm` form instead, whatever the
+	// stored name is, so only a real room can ever be `^`-prefixed.
+	const isDorm = room.IsDorm === true
 	const rawName = str(room.Name, 'Room')
-	const name = rawName.startsWith('^') || rawName.startsWith('@') ? rawName : `^${rawName}`
+	const name =
+		rawName.startsWith('^') || rawName.startsWith('@')
+			? rawName
+			: isDorm
+				? `@${rawName}'s Dorm`
+				: `^${rawName}`
 	return {
 		roomId: num(room.RoomId, 1),
 		subRoomId: num(sub?.SubRoomId, 1),

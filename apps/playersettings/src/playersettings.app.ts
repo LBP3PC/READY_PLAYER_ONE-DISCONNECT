@@ -306,10 +306,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare playersettings',
+					title: 'REC BLUE playersettings',
 					version: '1.0.0',
 					description: [
-						'The player key/value settings bag for recflare, a private-server reimplementation of',
+						'The player key/value settings bag for REC BLUE, a private-server reimplementation of',
 						'the Rec Room backend. The client reads these on load and writes them back as the',
 						'player toggles options; they are stored in a per-player KV map, seeded with the',
 						'reference defaults on a player’s first read.',

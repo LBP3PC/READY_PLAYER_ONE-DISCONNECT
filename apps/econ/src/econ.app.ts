@@ -45,7 +45,6 @@ import { censorSwears } from '../../api/src/sanitize'
 // the frames this worker builds are typed by the shapes the client actually parses — a
 // wrong or renamed key (see the `Platform`/`BalanceType` trap) fails the build here.
 import { BalanceAddType, KickReportCategory } from '../../notify/src/notification-payloads'
-import type { ModerationKickPayload } from '../../notify/src/notification-payloads'
 import { NotificationType } from '../../notify/src/notification-types'
 import adCarouselItems from '../static/ad-carousel-items.json'
 import consumableDefinitions from '../static/consumables.json'
@@ -65,15 +64,14 @@ import {
 	isSpendable,
 	spendCurrency,
 } from './balance-db'
-import { getCatalogItem, getStoreListings, toCatalogAvatarItem } from './catalog-db'
-// `LEGACY_CLIENT_BUILD` is shared with the storefront generator rather than restated: it picks
-// which store FILE a caller is served here, and is what the generator's help names.
 import {
-	CatalogKind,
-	LEGACY_CLIENT_BUILD,
-	type StoreListing,
-	type StorefrontDump,
-} from './catalog-load'
+	getCatalogItem,
+	getCatalogItemById,
+	getCatalogItemByName,
+	getStoreListings,
+	toCatalogAvatarItem,
+} from './catalog-db'
+import { CatalogKind, LEGACY_CLIENT_BUILD } from './catalog-load'
 import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } from './challenge-db'
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
@@ -82,9 +80,11 @@ import {
 	getConsumables,
 	grantConsumable,
 } from './consumables-db'
+import { dailyStorefront } from './daily-storefront'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
 import { clientKnowsSkin } from './equipment-skins'
+import { halloweenCatalog, halloweenIsLive } from './halloween-shop'
 import {
 	getOwnedCustomAvatarItems,
 	grantCustomAvatarItem,
@@ -226,8 +226,6 @@ import {
 	updateRoomKey,
 } from './room-key-db'
 import { getRoomPurchasables } from './room-purchasables-db'
-import { halloweenCatalog, halloweenIsLive } from './halloween-shop'
-import { dailyStorefront } from './daily-storefront'
 import { basePriceListings, basePriceStorefront } from './storefront-pricing'
 import {
 	addWishlistItem,
@@ -245,11 +243,13 @@ import type {
 	BalanceResponsePayload,
 	ConsumableMappingPayload,
 	LocalRoomKeyPayload,
+	ModerationKickPayload,
 	PurchaseBalanceModificationPayload,
 	RoomCurrencyPayload,
 } from '../../notify/src/notification-payloads'
 import type { Avatar } from './avatar-db'
 import type { CatalogRow } from './catalog-db'
+import type { StorefrontDump, StoreListing } from './catalog-load'
 import type {
 	ChallengeGiftBlock,
 	EquipmentGift,
@@ -263,6 +263,9 @@ import type { RoomConsumable, RoomConsumableInventoryItem } from './room-consuma
 import type { RoomCurrency, RoomCurrencyPurchaseOffer } from './room-currency-db'
 import type { RoomKey, RoomKeyHolding } from './room-key-db'
 import type { WishlistItem } from './wishlist-db'
+
+// `LEGACY_CLIENT_BUILD` is shared with the storefront generator rather than restated: it picks
+// which store FILE a caller is served here, and is what the generator's help names.
 
 // Invention storage (owned by the `api` worker, on this same `recflare` database).
 // Imported directly rather than copied: these are plain D1 helpers with no bindings of
@@ -1284,11 +1287,11 @@ function syntheticStoreItem(
 	price: number,
 	tokens: number
 ): StoreItem {
-	const item = JSON.parse(
-		JSON.stringify(template ?? FALLBACK_STORE_ITEM)
-	) as Record<string, any>
+	const item = JSON.parse(JSON.stringify(template ?? FALLBACK_STORE_ITEM)) as Record<string, any>
 	item.PurchasableItemId = id
-	item.Prices = [{ CurrencyType: CurrencyType.RecCenterTokens, Price: price, StorefrontSaleData: null }]
+	item.Prices = [
+		{ CurrencyType: CurrencyType.RecCenterTokens, Price: price, StorefrontSaleData: null },
+	]
 	item.SubscriberPrices = null
 	const drop = item.GiftDrop as Record<string, any>
 	drop.GiftDropId = id
@@ -1385,7 +1388,8 @@ function recBluePlusItem(template?: StoreItem): StoreItem {
  */
 function withRecBluePlus(storefront: Storefront, storefrontType: number): Storefront {
 	if (storefrontType !== 1 && storefrontType !== 3) return storefront
-	if (storefront.StoreItems.some((it) => it.PurchasableItemId === REC_BLUE_PLUS_ITEM_ID)) return storefront
+	if (storefront.StoreItems.some((it) => it.PurchasableItemId === REC_BLUE_PLUS_ITEM_ID))
+		return storefront
 	// Hérité d'un item réel de CE catalogue : la forme que ce build sait décoder.
 	const template = storefront.StoreItems[0]
 	return {
@@ -1501,7 +1505,10 @@ async function withRecBlueSkins(
 				a.GiftDrop.FriendlyName.localeCompare(b.GiftDrop.FriendlyName)
 		)
 		const page = storefrontType - SKIN_PAGES[0]
-		return { ...storefront, StoreItems: ordered.filter((_, index) => index % SKIN_PAGES.length === page) }
+		return {
+			...storefront,
+			StoreItems: ordered.filter((_, index) => index % SKIN_PAGES.length === page),
+		}
 	}
 	const byGuid = new Map(all.map((item) => [item.GiftDrop.EquipmentModificationGuid, item]))
 	// Un catalogue qui liste déjà la skin garde SON article, mais prend notre prix : c'est ce
@@ -1554,7 +1561,8 @@ interface RecBlueBundle {
 const REC_BLUE_BUNDLES: Record<number, RecBlueBundle> = {
 	990002: {
 		name: 'Rec Trooper Bundle',
-		tooltip: 'Les cinq sets Rec Trooper complets : casque, gilet et gants (rouge, bleu, jaune, rose, noir).',
+		tooltip:
+			'Les cinq sets Rec Trooper complets : casque, gilet et gants (rouge, bleu, jaune, rose, noir).',
 		price: 38500,
 		tokens: 0,
 		items: [
@@ -1620,9 +1628,9 @@ async function grantRecBlueBundle(
 	const message = `REC BLUE : ${bundle.name}`
 	const storefront = await loadStorefront(c, 3)
 	for (const name of bundle.items) {
-		const found = storefront?.StoreItems.find((it) => it.GiftDrop.FriendlyName === name)
-		if (found === undefined) continue
-		const granted = await grantGiftDrop(c, accountId, found.GiftDrop, message)
+		const found = await findGiftDropByName(c, storefront, name)
+		if (found === null) continue
+		const granted = await grantGiftDrop(c, accountId, found, message)
 		await pushGiftReceived(c, accountId, granted, message, COACH_ACCOUNT_ID)
 	}
 	if (bundle.tokens > 0) {
@@ -1734,8 +1742,47 @@ async function findStoreItem(
 	if (purchasableItemId === REC_BLUE_PLUS_ITEM_ID) {
 		return recBluePlusItem(storefront?.StoreItems[0])
 	}
-	if (storefront === null) return null
-	return storefront.StoreItems.find((it) => it.PurchasableItemId === purchasableItemId) ?? null
+	const listed = storefront?.StoreItems.find((it) => it.PurchasableItemId === purchasableItemId)
+	if (listed !== undefined) return listed
+	// Le catalogue est l'UNION des deux vitrines servies (voir `legacyOnlyAvatarItemListings`) :
+	// une tenue que seule la vitrine 2023 vend n'est dans aucun `sf3-2025.json`, mais elle est
+	// dans le catalogue et donc achetable ici, au prix de base que `purchasableitems` annonce.
+	//
+	// Réservé à la vitrine générale (3), la seule que le catalogue charge, ET aux builds qui en
+	// sont servis : un client 2023 achète avec les numéros de `sf3.json`, donc résoudre un id
+	// 2025 pour lui achèterait autre chose que ce qu'il a cliqué — d'où le 404 qu'il recevait
+	// déjà. Même bascule que `storefrontAssetPath`, pour la même raison.
+	if (storefrontType !== 3) return null
+	const build = await authedBuild(c)
+	if (build === null || build <= LEGACY_CLIENT_BUILD) return null
+	const row = await getCatalogItemById(c.env.DB, purchasableItemId)
+	if (row?.listing == null) return null
+	return basePriceListings([JSON.parse(row.listing) as StoreItem])[0] ?? null
+}
+
+/**
+ * Le listing qu'un nom désigne, quel que soit le build du demandeur.
+ *
+ * D'abord la vitrine qu'il regarde — c'est elle qui est affichée, et les fichiers 2023 et 2025
+ * numérotent différemment le même article — puis la table `catalog`, qui est l'union des deux
+ * (voir `legacyOnlyAvatarItemListings`). Sans cette seconde étape, un bundle nommant une tenue
+ * que seule la vitrine 2023 vend ne donnerait rien à un joueur de 2025, alors que l'article est
+ * bien au catalogue.
+ */
+async function findGiftDropByName(
+	c: Context<App>,
+	storefront: Storefront | null,
+	name: string
+): Promise<StoreGiftDrop | null> {
+	const listed = storefront?.StoreItems.find((it) => it.GiftDrop.FriendlyName === name)
+	if (listed !== undefined) return listed.GiftDrop
+	const row = await getCatalogItemByName(c.env.DB, name)
+	if (row?.listing == null) return null
+	// La ligne du catalogue porte la page CAPTURÉE, pas le DTO de ce worker : `Context` y est
+	// présent (c'est le champ que `StoreGiftDrop` exige et que le type du listing ne nomme pas),
+	// le reste des champs suit tel quel.
+	const drop = (JSON.parse(row.listing) as StoreListing).GiftDrop
+	return { ...drop, Context: Number(drop.Context ?? 0) } as StoreGiftDrop
 }
 
 /**
@@ -3744,7 +3791,9 @@ const app = new Hono<App>({ strict: false })
 			// A 2023 wardrobe is keyed by item id. Old purchases lack ids entirely and are
 			// returned as 0; duplicates of default items can also appear in the inventory.
 			// Correct only the response, leaving stored inventory and descriptors unchanged.
-			return c.json(build === null || build <= Number(GAME_VERSION) ? legacyWardrobeItems(items) : items)
+			return c.json(
+				build === null || build <= Number(GAME_VERSION) ? legacyWardrobeItems(items) : items
+			)
 		}
 	)
 
@@ -6653,7 +6702,7 @@ const app = new Hono<App>({ strict: false })
 				'price), not the new total. Pushes a StorefrontBalancePurchase socket frame that SETS the',
 				'buyer’s account-wide bucket to the RESULTING total, so the frame, this body and a',
 				'`GET /balance` re-fetch all agree (`Delta` there is display-only).\n\n' +
-				'An item whose `GiftDrop.SubscribersOnly` is true is sold to a Rec Room Plus member only: a',
+					'An item whose `GiftDrop.SubscribersOnly` is true is sold to a Rec Room Plus member only: a',
 				'buyer without Plus is refused with a 403 and nothing is charged, so the Plus-only outfits',
 				'stay Plus-only however the client renders them.',
 			].join(' '),
@@ -8678,10 +8727,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare econ',
+					title: 'REC BLUE econ',
 					version: '1.0.0',
 					description: [
-						'Avatar and economy endpoints for recflare, a private-server reimplementation of the',
+						'Avatar and economy endpoints for REC BLUE, a private-server reimplementation of the',
 						'Rec Room backend. The client calls these on the `econ` host; many are also served by',
 						'the `api` worker. Storefront catalogs are static assets (`sf{N}.json`); balances,',
 						'inventory, consumables, saved outfits and gift boxes are D1-backed.',
@@ -8741,7 +8790,9 @@ app.post('/api/site/grant', async (c) => {
 		tokens?: number
 		message?: string
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	const tokens = Number(body?.tokens ?? 0)
 	if (username === '' || !Number.isSafeInteger(tokens) || tokens <= 0) {
 		return c.json({ error: 'bad request' }, 400)
@@ -8794,7 +8845,9 @@ app.post('/api/site/debit', async (c) => {
 		username?: string
 		tokens?: number
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	const tokens = Number(body?.tokens ?? 0)
 	if (username === '' || !Number.isSafeInteger(tokens) || tokens <= 0) {
 		return c.json({ error: 'bad request' }, 400)
@@ -8881,8 +8934,8 @@ app.get('/api/site/players', async (c) => {
 			createdAt: row.createdAt,
 			level: row.level,
 			xp: row.xp,
-			likes: row.likes
-		}))
+			likes: row.likes,
+		})),
 	})
 })
 
@@ -8968,7 +9021,7 @@ app.post('/api/site/player-like', async (c) => {
 	return c.json({
 		liked: true,
 		newLike: inserted !== null,
-		likes: await sitePlayerLikes(c.env.DB, account.accountId)
+		likes: await sitePlayerLikes(c.env.DB, account.accountId),
 	})
 })
 
@@ -9112,8 +9165,8 @@ app.get('/api/site/photos', async (c) => {
 			image: row.image,
 			username: usernames.get(row.player) ?? `Player${row.player}`,
 			room: roomNames.get(row.room) ?? null,
-			takenAt: row.takenAt
-		}))
+			takenAt: row.takenAt,
+		})),
 	})
 })
 
@@ -9127,7 +9180,7 @@ app.get('/api/site/room-online', async (c) => {
 
 	const players = await countPlayersByRoom(c.env.DB)
 	return c.json({
-		rooms: [...players].map(([id, count]) => ({ id, players: count }))
+		rooms: [...players].map(([id, count]) => ({ id, players: count })),
 	})
 })
 
@@ -9148,8 +9201,8 @@ app.get('/api/site/room-stats', async (c) => {
 			id: row.id,
 			visits: row.visits ?? 0,
 			cheers: row.cheers ?? 0,
-			favorites: row.favorites ?? 0
-		}))
+			favorites: row.favorites ?? 0,
+		})),
 	})
 })
 
@@ -9165,7 +9218,9 @@ app.post('/api/site/plus', async (c) => {
 		username?: string
 		until?: string | null
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const until = body?.until === null || body?.until === undefined ? null : String(body.until)
 	if (until !== null && Number.isNaN(Date.parse(until))) return c.json({ error: 'bad date' }, 400)
@@ -9189,7 +9244,9 @@ app.post('/api/site/ban', async (c) => {
 		reason?: string
 		until?: string | null
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -9269,7 +9326,9 @@ app.post('/api/site/role', async (c) => {
 		username?: string
 		role?: string
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const role = String(body?.role ?? '').trim()
 	if (role !== 'member' && role !== 'moderator' && role !== 'admin') {
@@ -9298,7 +9357,9 @@ app.post('/api/site/certify', async (c) => {
 		username?: string
 		certified?: boolean
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const certified = body?.certified !== false
 
@@ -9322,7 +9383,9 @@ app.post('/api/site/developer', async (c) => {
 		username?: string
 		developer?: boolean
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const developer = body?.developer !== false
 
@@ -9341,7 +9404,9 @@ app.get('/api/site/certified', async (c) => {
 	const given = (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '')
 	if (expected === '' || given !== expected) return c.json({ error: 'unauthorized' }, 401)
 
-	const username = String(c.req.query('username') ?? '').trim().toLowerCase()
+	const username = String(c.req.query('username') ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -9363,7 +9428,9 @@ app.get('/api/site/balance', async (c) => {
 	const given = (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '')
 	if (expected === '' || given !== expected) return c.json({ error: 'unauthorized' }, 401)
 
-	const username = String(c.req.query('username') ?? '').trim().toLowerCase()
+	const username = String(c.req.query('username') ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -9436,7 +9503,9 @@ app.get('/api/site/inventory', async (c) => {
 	const given = (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '')
 	if (expected === '' || given !== expected) return c.json({ error: 'unauthorized' }, 401)
 
-	const username = String(c.req.query('username') ?? '').trim().toLowerCase()
+	const username = String(c.req.query('username') ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -9469,7 +9538,9 @@ app.post('/api/site/buy', async (c) => {
 	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
 		return c.json({ error: 'bad request' }, 400)
 	}
-	const username = String(body.username ?? '').trim().toLowerCase()
+	const username = String(body.username ?? '')
+		.trim()
+		.toLowerCase()
 	const storefrontType = Number(body.storefront)
 	const purchasableItemId = Number(body.item)
 	if (
@@ -9558,21 +9629,9 @@ app.post('/api/site/buy', async (c) => {
 	// dons du serveur poussent déjà : la boîte (que le client consomme ensuite par
 	// `POST /api/avatar/v2/gifts/consume`) puis le solde RÉSULTANT du débit.
 	if (granted !== null) {
-		await pushGiftReceived(
-			c,
-			account.accountId,
-			granted,
-			DEFAULT_GIFT_MESSAGE,
-			COACH_ACCOUNT_ID
-		)
+		await pushGiftReceived(c, account.accountId, granted, DEFAULT_GIFT_MESSAGE, COACH_ACCOUNT_ID)
 	}
-	await pushBalancePurchase(
-		c,
-		account.accountId,
-		CurrencyType.RecCenterTokens,
-		-charge,
-		balance
-	)
+	await pushBalancePurchase(c, account.accountId, CurrencyType.RecCenterTokens, -charge, balance)
 
 	return c.json({
 		ok: true,
@@ -9590,7 +9649,9 @@ app.post('/api/site/buy', async (c) => {
 // ---------------------------------------------------------------------------
 
 /** Les vitrines où l'administration peut piocher, dans l'ordre du menu du site. */
-const GIFT_STOREFRONTS = [3, 2, 1, 100, 101, 102, 103, 300, 400, 401, 402, 403, 404, 405, 406, 500, 600]
+const GIFT_STOREFRONTS = [
+	3, 2, 1, 100, 101, 102, 103, 300, 400, 401, 402, 403, 404, 405, 406, 500, 600,
+]
 
 /**
  * `GET /api/site/catalog?storefront=3` : tout ce que la vitrine contient, prix ou non —
@@ -9637,7 +9698,9 @@ app.post('/api/site/gift-item', async (c) => {
 	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
 		return c.json({ error: 'bad request' }, 400)
 	}
-	const username = String(body.username ?? '').trim().toLowerCase()
+	const username = String(body.username ?? '')
+		.trim()
+		.toLowerCase()
 	const storefrontType = Number(body.storefront)
 	const purchasableItemId = Number(body.item)
 	if (
@@ -9655,7 +9718,10 @@ app.post('/api/site/gift-item', async (c) => {
 	if (item === null) return c.json({ error: 'no such item' }, 404)
 
 	// Le message de la boîte : celui de l'administration, sinon le défaut d'un achat.
-	const message = String(body.message ?? '').trim().slice(0, 200) || DEFAULT_GIFT_MESSAGE
+	const message =
+		String(body.message ?? '')
+			.trim()
+			.slice(0, 200) || DEFAULT_GIFT_MESSAGE
 	// La quantité : seul un consommable s'empile, et ses exemplaires tiennent dans UNE boîte —
 	// c'est la ligne groupée de la boutique (`copies`). Un objet qu'on ne possède qu'une fois
 	// ne peut pas être donné deux fois, donc la quantité y retombe à 1.
@@ -9664,8 +9730,7 @@ app.post('/api/site/gift-item', async (c) => {
 		return c.json({ error: 'bad request' }, 400)
 	}
 	const stacks =
-		typeof item.GiftDrop.ConsumableItemDesc === 'string' &&
-		item.GiftDrop.ConsumableItemDesc !== ''
+		typeof item.GiftDrop.ConsumableItemDesc === 'string' && item.GiftDrop.ConsumableItemDesc !== ''
 	const copies = stacks ? wanted : 1
 	const granted = await grantGiftDrop(c, account.accountId, item.GiftDrop, message, {
 		fromPlayerId: COACH_ACCOUNT_ID,

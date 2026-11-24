@@ -5646,10 +5646,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare rooms',
+					title: 'REC BLUE rooms',
 					version: '1.0.0',
 					description: [
-						'The room server for recflare, a private-server reimplementation of the Rec Room',
+						'The room server for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend: room storage, the browse/search feeds, per-player cheers and favorites,',
 						'the owner’s room settings, and subrooms.',
 						'',

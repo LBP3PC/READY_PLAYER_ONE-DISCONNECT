@@ -11,9 +11,9 @@
 # created, and any tuning knobs they want to change. That one file feeds both `just deploy`
 # and `just dev`, so a value is never configured twice.
 
-# Names the deploy scripts consume themselves — the domain and the ids of the operator's
-# Cloudflare resources. Everything else in .env is worker config; see recflare_vars.
-RECFLARE_RESERVED="DOMAIN SUBDOMAINS D1 KV SECRETS_STORE ENV_LOADED"
+# Names excluded from plain Worker vars: deploy inputs and the legacy bridge secret.
+# The bridge token is managed as a Worker secret, not injected from the environment.
+RECFLARE_RESERVED="DOMAIN SUBDOMAINS D1 KV SECRETS_STORE ENV_LOADED SITE_BRIDGE_TOKEN"
 
 # Load the root .env, letting anything already in the environment win. The file is a local
 # convenience; CI exports the same names as secrets and must not be clobbered by a stray

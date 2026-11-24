@@ -301,7 +301,9 @@ export function defaultAccount(id: number, overrides: Partial<Account> = {}): Ac
 		accountId: id,
 		username: `Player${id}`,
 		displayName: `Player${id}`,
-		profileImage: 'DefaultProfileImage.jpg',
+		// Aucune image de profil par défaut : un compte neuf n'a pas de photo. Le client
+		// affiche alors son avatar vide au lieu d'une image imposée par le serveur.
+		profileImage: '',
 		bannerImage: '',
 		displayEmoji: '',
 		isJunior: false,

@@ -1,6 +1,11 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "ns",
+	// Le client peut interroger le name server sur l'adresse workers.dev (celle que
+	// documente DEPLOIEMENT.md) : sans ce drapeau, ce hostname répond 404 « error code:
+	// 1042 » et le jeu s'arrête sur « Failed to connect to RecNet ». Les deux adresses
+	// servent alors le même document.
+	"workers_dev": true,
 	"main": "src/ns.app.ts",
 	"compatibility_date": "2026-06-16",
 	"compatibility_flags": ["nodejs_compat"],

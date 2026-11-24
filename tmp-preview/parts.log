@@ -1,0 +1,14 @@
+[13:58:40] plan
+fichiers: 7763 | morceaux: 5
+  part-1 : 2.25 Go (1 fichier(s), gros fichier seul)
+  part-2 : 1.90 Go (37 fichier(s))
+  part-3 : 1.90 Go (390 fichier(s))
+  part-4 : 1.90 Go (2063 fichier(s))
+  part-5 : 0.09 Go (5272 fichier(s))
+[13:58:40] part-1 : 1 fichier(s)
+[13:58:45] part-2 : 37 fichier(s)
+[13:58:49] part-3 : 390 fichier(s)
+[13:58:53] part-4 : 2063 fichier(s)
+[13:58:59] part-5 : 5272 fichier(s)
+[13:59:01] archive finie
+TERMINE

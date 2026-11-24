@@ -11,6 +11,7 @@ import {
 
 import { SCHEMA_DDL as CUSTOM_AVATAR_ITEM_SCHEMA_DDL } from '../../../../api/src/custom-avatar-items-db'
 import { CATALOG_SCHEMA_DDL } from '../../../../econ/src/catalog-db'
+import skinTable from '../../../../econ/static/db/skins.json'
 import curatedLists from '../../../static/curated-lists.json'
 
 import type { Env } from '../../context'
@@ -97,6 +98,27 @@ const CATALOG_SKIN_ID = 90_002
 const CATALOG_SKINS_SEEDED = 70
 
 /**
+ * Les ids que le client sait dessiner, pris à la table du jeu (`skins.json`) : un GUID, ou l'id
+ * base64 court d'avant. Les seeds sont de VRAIS ids parce que la rangée `skinsitems` n'offre que
+ * ceux-là — une skin absente de cette table est une tuile vide pour le client.
+ */
+const CLIENT_KNOWN_SKIN_GUIDS = skinTable
+	.map((skin) => skin.ModificationGuid)
+	.filter((guid) => guid.length === 36 || (guid.length >= 19 && guid.length <= 28))
+
+/**
+ * Deux skins que le client ne sait PAS dessiner, comme les treize que la boutique 2025 porte.
+ * L'une est bien formée mais absente de la table ; l'autre y est mais TRONQUÉE (le vrai cas :
+ * `4d70545-…` au lieu de `c4d70545-…`), donc mal formée.
+ */
+const CATALOG_UNRESOLVABLE_SKINS = [
+	'ffffffff-ffff-ffff-ffff-ffffffffffff',
+	'4d70545-cdf1-4fb1-924b-613de0327faf',
+] as const
+/** Leur range d'ids, au-dessus des skins résolvables pour rester hors des assertions existantes. */
+const CATALOG_UNRESOLVABLE_SKIN_ID = 91_001
+
+/**
  * First-party custom avatar items the GENERIC rows draw, as `[name, OutfitType]`. There are more
  * eligible items than a row holds overall, while the tops category has exactly 49 shirts and
  * one team jersey so its category assertion is deterministic; other slots fill the rest.
@@ -181,12 +203,22 @@ beforeAll(async () => {
 	// Skins. They are in the catalog but are NOT avatar items, so an avatar-item row must never
 	// offer one — and `skinsitems` must offer nothing else. More than a row holds, so its LIMIT
 	// and randomness are exercised the same way the avatar-item rows are.
-	for (let i = 0; i < CATALOG_SKINS_SEEDED; i++) {
+	for (const [i, guid] of CLIENT_KNOWN_SKIN_GUIDS.slice(0, CATALOG_SKINS_SEEDED).entries()) {
 		await env.DB.prepare(
 			`INSERT INTO catalog (item_key, catalog_id, kind, friendly_name, rarity, platform_mask, prefab_name)
 			 VALUES (?1, ?2, 'skin', ?3, 0, -1, '[MakerPen]')`
 		)
-			.bind(`seed-skin-guid-${i}`, CATALOG_SKIN_ID + i, `Seeded Skin ${i}`)
+			.bind(guid, CATALOG_SKIN_ID + i, `Seeded Skin ${i}`)
+			.run()
+	}
+	// Deux skins que le client ne sait pas dessiner, au catalogue comme les vraies : une rangée
+	// ne doit jamais les offrir (le client écrirait `Failed to find skin <guid>`).
+	for (const [i, guid] of CATALOG_UNRESOLVABLE_SKINS.entries()) {
+		await env.DB.prepare(
+			`INSERT INTO catalog (item_key, catalog_id, kind, friendly_name, rarity, platform_mask, prefab_name)
+			 VALUES (?1, ?2, 'skin', ?3, 0, -1, '[MakerPen]')`
+		)
+			.bind(guid, CATALOG_UNRESOLVABLE_SKIN_ID + i, `Broken Skin ${i}`)
 			.run()
 	}
 
@@ -1093,6 +1125,14 @@ it('fills the skinsitems (type=4) row with equipment skins, not avatar items', a
 
 	// Still random, like the other store rows.
 	expect(await read('skinsitems')).not.toEqual(skins)
+
+	// Et jamais une skin que le client ne sait pas résoudre — le même filtre que la boutique
+	// d'econ (`clientKnowsSkin`). Plusieurs tirages : une seule rangée de 50 pourrait manquer
+	// les deux lignes cassées par hasard, et un test qui ne les voit pas ne prouve rien.
+	for (let i = 0; i < 20; i++) {
+		const drawn = await read('skinsitems')
+		expect(drawn.filter((n) => n >= CATALOG_UNRESOLVABLE_SKIN_ID)).toEqual([])
+	}
 
 	// Case-folded like every row key.
 	const cased = await read('SkinsItems')
