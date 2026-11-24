@@ -56,7 +56,15 @@ import sf3 from '../../../static/storefronts/sf3.json'
 import sf101 from '../../../static/storefronts/sf101.json'
 import hairProducts from '../../../static/storefronts/rec-blue-hair-dye.json'
 import recBlueSkins from '../../../static/storefronts/rec-blue-skins.json'
+import { clientKnowsSkin } from '../../equipment-skins'
 import { basePriceListings, NEXT_UPDATE_SENTINEL } from '../../storefront-pricing'
+
+// Les skins de `rec-blue-skins.json` que la build sait dessiner. Les autres — treize — n'ont
+// pas de ligne dans la table du jeu (ou un guid tronqué) : le client ne peut que logger
+// `Failed to find skin <guid>` et laisser la case vide, donc elles ne sont pas mises en vente.
+const soldSkins = recBlueSkins.filter((item) =>
+	clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid)
+)
 import { SCHEMA_DDL } from '../../avatar-db'
 import {
 	BALANCE_SCHEMA_DDL,
@@ -4694,10 +4702,15 @@ describe('econ endpoints', () => {
 		expect(res.status).toBe(200)
 		const body = (await res.json()) as { StoreItems: StoreListing[] }
 		const served = body.StoreItems.filter((item) => item.GiftDrop.EquipmentModificationGuid !== '')
-		expect(served).toHaveLength(recBlueSkins.length)
+		expect(served).toHaveLength(soldSkins.length)
+		// Aucune case vide : une skin que le client ne sait pas résoudre ne s'affiche pas et
+		// ne fait que logger `Failed to find skin <guid>` (voir `clientKnowsSkin`).
+		expect(
+			served.every((item) => clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid))
+		).toBe(true)
 		// Un skin par GUID : le catalogue n'a pas à montrer deux fois la même modification.
 		expect(new Set(served.map((item) => item.GiftDrop.EquipmentModificationGuid)).size).toBe(
-			recBlueSkins.length
+			soldSkins.length
 		)
 		// Prix du vrai magasin, solde comprise dans les fichiers ? Aucune : prix de base.
 		for (const skin of served) {
@@ -4709,11 +4722,21 @@ describe('econ endpoints', () => {
 		const gold = served.filter((item) => item.GiftDrop.FriendlyName.includes('(Gold)'))
 		expect(gold.length).toBeGreaterThan(0)
 		expect(gold.every((item) => item.Prices.every((p) => p.Price === 5_000_000))).toBe(true)
-		// Les deux Maker Pen que le dump laisse sans prix sont vendues au prix fixe.
-		const puma = served.find((item) => item.GiftDrop.FriendlyName === 'SUPER PUMA Maker Pen')
+		// Les deux Maker Pen que le dump laisse sans prix : le build 2023 ne les reçoit PAS —
+		// ce client ne connaît pas ces skins (`clientKnowsSkin`), il n'en afficherait que deux
+		// cases vides et deux `Failed to find skin` — mais un build récent les a déjà dans son
+		// propre catalogue, et notre prix s'y applique.
+		const modern = (await (
+			await exports.default.fetch(`${ORIGIN}/api/storefronts/v3/giftdropstore/3`, {
+				headers: await bearer('430', undefined, '20250718.01'),
+			})
+		).json()) as { StoreItems: StoreListing[] }
+		const puma = modern.StoreItems.find(
+			(item) => item.GiftDrop.FriendlyName === 'SUPER PUMA Maker Pen'
+		)
 		expect(puma?.Prices[0]?.Price).toBe(3000)
 		expect(puma?.SubscriberPrices?.[0]?.Price).toBe(2700)
-		const expo = served.find(
+		const expo = modern.StoreItems.find(
 			(item) => item.GiftDrop.FriendlyName === 'Creator Expo 2025 Makerpen Skin'
 		)
 		expect(expo?.Prices[0]?.Price).toBe(5000)
@@ -4736,6 +4759,9 @@ describe('econ endpoints', () => {
 			)
 		)
 		const missing = skinsJson
+			// La ligne tronquée de la table (`4d70545-cdf1-…`) n'est vendable sur aucun build :
+			// son id n'est pas un guid, donc le client ne peut pas la résoudre (`clientKnowsSkin`).
+			.filter((skin) => clientKnowsSkin(skin.ModificationGuid))
 			.filter((skin) => !sold.has(`${skin.PrefabName}|${skin.ModificationGuid}`))
 			.map((skin) => skin.FriendlyName)
 		expect(missing).toEqual([])
@@ -4769,15 +4795,15 @@ describe('econ endpoints', () => {
 			pages.push(body.StoreItems)
 		}
 		const served = pages.flat()
-		expect(served).toHaveLength(recBlueSkins.length)
-		expect(new Set(served.map((item) => item.PurchasableItemId)).size).toBe(recBlueSkins.length)
+		expect(served).toHaveLength(soldSkins.length)
+		expect(new Set(served.map((item) => item.PurchasableItemId)).size).toBe(soldSkins.length)
 		// Chaque page reste proche du sixième du catalogue (et jamais vide).
 		for (const [index, page] of pages.entries()) {
-			expect(Math.abs(page.length - recBlueSkins.length / 6), `page ${401 + index}`).toBeLessThan(2)
+			expect(Math.abs(page.length - soldSkins.length / 6), `page ${401 + index}`).toBeLessThan(2)
 		}
 		// Les skins Maker Pen, invisibles quand on servait les 284 à chaque page, sont bien là.
 		expect(served.filter((item) => item.GiftDrop.EquipmentPrefabName === '[MakerPen]').length).toBe(
-			recBlueSkins.filter((item) => item.GiftDrop.EquipmentPrefabName === '[MakerPen]').length
+			soldSkins.filter((item) => item.GiftDrop.EquipmentPrefabName === '[MakerPen]').length
 		)
 	})
 
@@ -5139,7 +5165,7 @@ describe('econ endpoints', () => {
 		// INCLUSIVE and that build keeps the captured sf3 exactly as it has always had it,
 		// plus les 22 teintures et les 3 potions ajoutées à la volée (`withRecBlueHairDye`) et
 		// les skins d'équipement (`withRecBlueSkins`), que le catalogue 2023 ignore.
-		const legacyCount = sf3.StoreItems.length + hairProducts.length + recBlueSkins.length
+		const legacyCount = sf3.StoreItems.length + hairProducts.length + soldSkins.length
 		const legacy = await store(await at('20230414'))
 		expect(legacy.StoreItems).toHaveLength(legacyCount)
 		// A same-day rebuild sorts by its DATE, not the `.NN` suffix.

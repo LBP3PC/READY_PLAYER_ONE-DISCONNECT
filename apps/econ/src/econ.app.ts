@@ -84,6 +84,7 @@ import {
 } from './consumables-db'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
+import { clientKnowsSkin } from './equipment-skins'
 import {
 	getOwnedCustomAvatarItems,
 	grantCustomAvatarItem,
@@ -1482,7 +1483,12 @@ async function withRecBlueSkins(
 	const res = await c.env.ASSETS.fetch(new URL(SKINS_ASSET, c.req.url))
 	// Un asset absent ne doit pas casser la boutique : on sert le catalogue tel quel.
 	if (!res.ok) return storefront
-	const skins = (await res.json()) as StoreItem[]
+	const all = (await res.json()) as StoreItem[]
+	// Les skins que la build sait dessiner, et elles seules : une ligne que la table du jeu ne
+	// connaît pas (ou dont le guid est tronqué) ne donne qu'une case vide et un
+	// `Failed to find skin <guid>` dans Player.log — voir `clientKnowsSkin`. Le PRIX, lui, se
+	// lit dans la liste complète (`all`), sinon les deux Maker Pen du dump perdraient le leur.
+	const skins = all.filter((item) => clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid))
 	// L'onglet « Skins » (401 à 406) : le catalogue est RÉPARTI sur les six pages — tri stable
 	// par outil puis par nom, puis un article sur six. Les six ensemble servent donc tout le
 	// catalogue sans doublon, et chaque page garde un éventail d'outils. Les 284 articles servis
@@ -1497,7 +1503,7 @@ async function withRecBlueSkins(
 		const page = storefrontType - SKIN_PAGES[0]
 		return { ...storefront, StoreItems: ordered.filter((_, index) => index % SKIN_PAGES.length === page) }
 	}
-	const byGuid = new Map(skins.map((item) => [item.GiftDrop.EquipmentModificationGuid, item]))
+	const byGuid = new Map(all.map((item) => [item.GiftDrop.EquipmentModificationGuid, item]))
 	// Un catalogue qui liste déjà la skin garde SON article, mais prend notre prix : c'est ce
 	// qui rend achetables les deux Maker Pen sans prix, sur les deux builds à la fois.
 	const items = storefront.StoreItems.map((item) => {
