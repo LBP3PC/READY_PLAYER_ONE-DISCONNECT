@@ -175,6 +175,16 @@ if [ "$CONFIG" = "wrangler.jsonc" ] && { [ -n "$NEEDS_D1" ] || [ -n "$NEEDS_KV" 
 	fi
 fi
 
+# The worker name `www` is TAKEN: it serves recblue.net and www.recblue.net from
+# `hosting/`. Custom domains follow the worker NAME, not the flags below, so a deploy
+# under that name replaces the REC BLUE site's code even with no `--domain` at all —
+# exactly what `apps/www` did on 2026-11-24. Refuse outright rather than trust that no
+# config is ever renamed back.
+if grep -q '"name"[[:space:]]*:[[:space:]]*"www"' "$CONFIG" 2>/dev/null; then
+	echo "error: worker name 'www' is reserved for the REC BLUE site (hosting/) — rename this app's worker, see apps/www/wrangler.jsonc" >&2
+	exit 1
+fi
+
 # The operator's tuning knobs, injected the same way as the resource ids above: each lives
 # in the .env as RECFLARE_<VAR> and rides along as a `--var`. See recflare_vars in
 # packages/tools/src/sh/env.sh. run-wrangler-dev passes the same flags, so one .env tunes
