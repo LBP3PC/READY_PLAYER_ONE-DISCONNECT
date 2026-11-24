@@ -5,8 +5,9 @@ export default defineConfig({
 	test: {
 		// Requests dispatched into the worker (`exports.default.fetch`/`SELF.fetch`) get slower
 		// the more have run before them in the same file — a vitest-pool-workers/workerd issue,
-		// reproducible in every app. The tail of api.test.ts runs ~250ms per request, which
-		// puts some tests past the 5s default under a loaded full-repo run.
+		// reproducible in every app: ~7ms for the first requests of a file, ~200ms by the 700th.
+		// The suite is therefore split into per-area files, so no isolate serves more than a few
+		// hundred requests; the timeout is headroom for the heaviest single test, not a crutch.
 		testTimeout: 30_000,
 	},
 	plugins: [
