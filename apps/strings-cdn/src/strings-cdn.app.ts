@@ -122,10 +122,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare strings-cdn',
+					title: 'REC BLUE strings-cdn',
 					version: '1.0.0',
 					description: [
-						'The localisation document for recflare, a private-server reimplementation of',
+						'The localisation document for REC BLUE, a private-server reimplementation of',
 						'the Rec Room backend. The client fetches it on load; keys it does not carry',
 						'fall back to the game’s own English tables, then to the key name.',
 					].join('\n'),

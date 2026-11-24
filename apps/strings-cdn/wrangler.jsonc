@@ -1,0 +1,17 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "strings-cdn",
+	"main": "src/strings-cdn.app.ts",
+	"compatibility_date": "2026-06-16",
+	"compatibility_flags": ["nodejs_compat"],
+	// Localisation document the game client fetches on load. Static content only, so
+	// there is nothing to bind: no D1, no KV, no secrets.
+	"upload_source_maps": true,
+	"observability": {
+		"enabled": false
+	},
+	"vars": {
+		"ENVIRONMENT": "development", // overridden during deployment
+		"SENTRY_RELEASE": "unknown" // overridden during deployment
+	}
+}
