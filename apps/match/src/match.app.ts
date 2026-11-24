@@ -10,6 +10,7 @@ import {
 	countOnlinePlayers,
 	createRoomInstance,
 	createRoomInvite,
+	deleteAbandonedPrivateInstance,
 	deleteEmptyRoomInstances,
 	deleteExpiredPresence,
 	deletePresence,
@@ -1988,6 +1989,17 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 		roomInstanceType: f.roomInstanceType,
 		gameVersion,
 	})
+	// Provable in the worker's own logs: one line per session minted, so two dorm entries
+	// for one account show two instance ids and two Photon rooms. Logged here rather than
+	// at each caller, so `/player/login`, `/matchmake/dorm` and `/matchmake/none` all report
+	// a dorm session the same way.
+	logger.info('dorm instance created', {
+		accountId,
+		roomId: instance.roomId,
+		roomInstanceId: instance.roomInstanceId,
+		photonRoomId: instance.photonRoomId,
+		gameVersion: gameVersion ?? '',
+	})
 	return roomInstanceFromRoom(c.env, room, true, instance.roomInstanceId, instance.photonRoomId)
 }
 
@@ -2108,8 +2120,10 @@ const app = new Hono<App>()
 			description: [
 				'Records the posted `LoginLock` in the player’s presence so later heartbeats can',
 				'verify they still own the session. Updates the live presence row if there is one,',
-				'entering the player’s dorm when it has no room; otherwise enters the dorm carrying the',
-				'lock. Answers `{ errorCode: 0 }`.',
+				'entering the player’s dorm when it has no room. When the live presence names the',
+				'caller’s own private dorm session, a fresh dorm session is minted and the abandoned',
+				'one retired; a real room the player is standing in is left untouched.',
+				'Answers `{ errorCode: 0 }`.',
 			].join(' '),
 			requestBody: form(LoginLockRequest, 'The session LoginLock GUID'),
 			responses: { 200: json(ExclusiveLoginResponse, 'errorCode 0') },
@@ -2147,8 +2161,42 @@ const app = new Hono<App>()
 			// with none enters their dorm here, so every session starts with a Photon room.
 			// (A client that answers a LATER presence update with `matchmake/dorm` gets a new
 			// session then; this one is what load-in itself joins.)
-			if (!presence?.roomInstance) {
+			const previousId = presence?.roomInstance?.roomInstanceId
+			if (previousId === undefined) {
 				await enterRoom(c, id, await playerDormInstance(c, id))
+			} else {
+				// A login is a NEW session, even when the previous presence is still inside its
+				// 15-minute TTL (the player quit and relaunched quickly). If that presence names
+				// the caller's OWN private dorm session, the Photon room is stale by definition:
+				// nobody has been in it since, so joining it lands on the alternating Code 8700.
+				// Launch on a fresh dorm session instead, and retire the abandoned one at once.
+				//
+				// A REAL room is never touched: a public instance, a shared private session of an
+				// unpublished room, someone else's instance, or a private session of a published
+				// room (type Public) keeps its presence exactly as it was — the player may still be
+				// standing in it, and login only records the lock there.
+				const stored = await getStoredRoomInstance(c.env.DB, previousId)
+				const room = stored ? await getRoomById(c.env.DB, stored.roomId) : null
+				if (
+					stored !== null &&
+					stored.ownerAccountId === id &&
+					stored.isPrivate &&
+					(stored.roomInstanceType === RoomInstanceType.Dormroom || room?.IsDorm === true)
+				) {
+					const fresh = await playerDormInstance(c, id)
+					await enterRoom(c, id, fresh)
+					try {
+						await deleteAbandonedPrivateInstance(c.env.DB, previousId, id)
+					} catch (error) {
+						// The player already has their new room: a failed cleanup must not fail the
+						// login. The cron sweep retires it within the grace window instead.
+						logger.warn('could not retire the previous dorm session', {
+							accountId: id,
+							roomInstanceId: previousId,
+							error,
+						})
+					}
+				}
 			}
 			return c.json({ errorCode: 0 })
 		}
@@ -3467,8 +3515,29 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
+			// The session this call replaces. Login mints a dorm so a client has a room to
+			// load into, and the client then asks for `dorm` seconds later — which mints
+			// another. The one presence named is abandoned the moment presence moves: same
+			// owner, private, nobody left in it. It is DELETED, never handed back: reusing it
+			// would put the build that just left into the Photon room this one joins, the exact
+			// mix that alternated good joins with Code 8700.
+			const leaving = (await getPresence<RoomInstance>(c.env.DB, id))?.roomInstance
+				?.roomInstanceId
 			const instance = await playerDormInstance(c, id)
 			await enterRoom(c, id, instance)
+			if (leaving !== undefined && leaving !== instance.roomInstanceId) {
+				try {
+					await deleteAbandonedPrivateInstance(c.env.DB, leaving, id)
+				} catch (error) {
+					// The player already has their new room: a failed cleanup must not fail the
+					// matchmake. The cron sweep retires it within the grace window instead.
+					logger.warn('could not retire the previous dorm session', {
+						accountId: id,
+						roomInstanceId: leaving,
+						error,
+					})
+				}
+			}
 			return matchmakeResult(c, 0, instance)
 		}
 	)
@@ -4002,10 +4071,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare match',
+					title: 'REC BLUE match',
 					version: '1.0.0',
 					description: [
-						'Matchmaking and presence for recflare, a private-server reimplementation of the Rec',
+						'Matchmaking and presence for REC BLUE, a private-server reimplementation of the Rec',
 						'Room backend. Rooms and room instances are D1-backed (matchmaking finds or creates a',
 						'`room_instance` per session); presence — the instance each player is currently in —',
 						'lives in the shared `presence` table and expires on a TTL. A cron sweep clears',

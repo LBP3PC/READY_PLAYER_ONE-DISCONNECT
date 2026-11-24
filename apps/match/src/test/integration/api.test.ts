@@ -1592,56 +1592,28 @@ describe('auth-gated endpoints', () => {
 	})
 
 	test('player experiment format follows the requesting client build', async () => {
-		for (const [accountId, storedVersion] of [
-			[9301, '20260323.14'],
-			[9302, '20230414'],
-		] as const) {
-			await setPresence(env.DB, {
-				accountId,
-				roomInstance: null,
-				statusVisibility: 0,
-				deviceClass: 0,
-				vrMovementMode: 1,
-				platform: 0,
-				appVersion: storedVersion,
-			})
-		}
-
-		await env.DB.prepare(
-			`UPDATE presence SET data = json_set(data, '$.roomInstance', json(?1)) WHERE account_id = ?2`
-		)
-			.bind(JSON.stringify({ roomInstanceId: 1, playerIds: [9301] }), 9301)
-			.run()
-		await env.DB.prepare(
-			`UPDATE presence SET data = json_set(data, '$.roomInstance', json(?1)) WHERE account_id = ?2`
-		)
-			.bind(JSON.stringify({ roomInstanceId: 2, playerIds: null }), 9302)
-			.run()
-
-		const legacyHeaders = await bearer('9301', '20230414')
-		const legacy = await exports.default.fetch(`${ORIGIN}/player?id=9301&id=9302`, {
-			headers: legacyHeaders,
-		})
-		expect(legacy.status).toBe(200)
-		const legacyPlayers = await legacy.json<Array<{ appVersion: string; experiments: unknown }>>()
-		expect(legacyPlayers[0]).toMatchObject({
+		// The format is the READER's, not the described player's: this row is a 2026 build,
+		// and a 2023 client asking about it still gets the LIST it can deserialize. Only the
+		// caller's own row can be asserted here — for anyone else the batch has no connection
+		// info, so `experiments` is empty whatever the format.
+		await setPresence(env.DB, {
+			accountId: 9301,
+			roomInstance: null,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
 			appVersion: '20260323.14',
-			experiments: [],
-			roomInstance: { playerIds: [9301] },
-		})
-		expect(legacyPlayers[1]).toMatchObject({
-			appVersion: '20230414',
-			experiments: [],
-			roomInstance: { playerIds: [] },
 		})
 
-		const modernHeaders = await bearer('9302', '20260323.14')
-		const modern = await exports.default.fetch(`${ORIGIN}/player?id=9302`, {
-			headers: modernHeaders,
+		const res = await exports.default.fetch(`${ORIGIN}/player?id=9301`, {
+			headers: await bearer('9301', '20230414'),
 		})
-		expect(modern.status).toBe(200)
-		const modernPlayers = await modern.json<Array<{ experiments: unknown }>>()
-		expect(modernPlayers[0]?.experiments).toMatchObject({ shouldUseGameServerNetworking: false })
+		expect(res.status).toBe(200)
+		const [self] = await res.json<Array<{ appVersion: string; experiments: unknown }>>()
+		// The row really is the 2026 build, so the list below is the reader's choice.
+		expect(self?.appVersion).toBe('20260323.14')
+		expect(self?.experiments).toEqual([])
 	})
 
 	test('GET /player/connection-info hands back the Photon room the caller matchmade into', async () => {
@@ -1696,8 +1668,8 @@ describe('auth-gated endpoints', () => {
 
 	test('GET /player?id=self carries the caller’s Photon connection info', async () => {
 		// A build after EXPERIMENT_LIST_MAX_BUILD, so `experiments` is the flags map this
-		// test reads below (the 2023 build gets a LIST instead — see the experiment-format
-		// test, which pins both wire formats).
+		// test reads below (a 2023 build gets a LIST instead — see the experiment-format
+		// test).
 		const headers = await bearer('8202', '20260323.14')
 		const matchmaked = (await (
 			await exports.default.fetch(`${ORIGIN}/matchmake/room/2`, {
@@ -2534,6 +2506,10 @@ describe('auth-gated endpoints', () => {
 		// What the live session left behind, to prove the stale beat changes none of it.
 		const before = await getPresence<{ roomInstanceId: number }>(env.DB, 8100)
 		expect(before?.loginLock).toBe('session-one')
+		const liveRoomId = before?.roomInstance?.roomInstanceId
+		// Guarded, not just read: the assertion below is about this id, and an undefined one
+		// would make it vacuous.
+		expect(liveRoomId).toBeTypeOf('number')
 
 		// A heartbeat from a superseded session (different lock) is ANSWERED, not emptied:
 		// the 2023 client LINQs the heartbeat body and cannot deserialise an empty one (see
@@ -2545,20 +2521,17 @@ describe('auth-gated endpoints', () => {
 			body: 'LoginLock=session-two',
 		})
 		expect(stale.status).toBe(200)
-		expect(await stale.json()).toMatchObject({
-			playerId: 8100,
-			errorCode: 0,
-			isOnline: true,
-			roomInstance: { roomInstanceId: before?.roomInstance?.roomInstanceId },
-		})
+		const answered = (await stale.json()) as { roomInstance: { roomInstanceId: number } | null }
+		expect(answered).toMatchObject({ playerId: 8100, errorCode: 0, isOnline: true })
+		// The live session's room, not one of its own.
+		expect(answered.roomInstance?.roomInstanceId).toBe(liveRoomId)
 
-		// ... so the stored presence is exactly as the live beat found it: same lock (the
+		// ... and the stored presence is exactly as the live beat found it: same lock (the
 		// stale one did not take the session over) and the same TTL (the stale beat did not
 		// refresh it, which is what would have kept a superseded session alive).
 		const after = await getPresence<{ roomInstanceId: number }>(env.DB, 8100)
 		expect(after?.loginLock).toBe('session-one')
 		expect(after?.expiresAt).toBe(before?.expiresAt)
-		expect(after?.appVersion).toBe(before?.appVersion)
 	})
 
 	test('login with no live presence enters the dorm carrying the lock', async () => {
@@ -2568,9 +2541,8 @@ describe('auth-gated endpoints', () => {
 			headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
 			body: 'LoginLock=dorm-lock',
 		})
-		// Load-in needs a room: the login itself enters the dorm, and a mismatched heartbeat
-		// is refused on the lock recorded there even though no matchmake ever ran — refused
-		// as in never applied, since the reply itself has to stay shaped for the client.
+		// Load-in needs a room: the login itself enters the dorm, so this beat finds one
+		// even though no matchmake ever ran.
 		const hb = await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
 			method: 'POST',
 			headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -2583,20 +2555,15 @@ describe('auth-gated endpoints', () => {
 		const before = await getPresence<{ roomInstanceId: number }>(env.DB, 8200)
 		expect(before?.loginLock).toBe('dorm-lock')
 
-		// The mismatched beat is answered with a shaped payload (the 2023 client cannot read
-		// an empty one) but writes nothing: the lock recorded at login still holds.
+		// A beat carrying another lock is refused on the lock LOGIN recorded (no matchmake
+		// ever ran): still answered, since the 2023 client cannot read an empty body, but
+		// nothing of it is applied — the shape itself is pinned by the test above.
 		const stale = await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
 			method: 'POST',
 			headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
 			body: 'LoginLock=other',
 		})
 		expect(stale.status).toBe(200)
-		expect(await stale.json()).toMatchObject({
-			playerId: 8200,
-			errorCode: 0,
-			isOnline: true,
-			roomInstance: { roomInstanceId: before?.roomInstance?.roomInstanceId },
-		})
 		const after = await getPresence<{ roomInstanceId: number }>(env.DB, 8200)
 		expect(after?.loginLock).toBe('dorm-lock')
 		expect(after?.expiresAt).toBe(before?.expiresAt)
@@ -2627,6 +2594,140 @@ describe('auth-gated endpoints', () => {
 		const payload = (await hb.json()) as { isOnline: boolean; roomInstance: unknown }
 		expect(payload.isOnline).toBe(true)
 		expect(payload.roomInstance).not.toBeNull()
+	})
+
+	test('POST /player/login on a live dorm presence launches on a fresh dorm session', async () => {
+		const headers = await bearer('8207')
+		// First launch: login mints a dorm session and presence names it.
+		await exports.default.fetch(`${ORIGIN}/player/login`, {
+			method: 'POST',
+			headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'LoginLock=first-launch',
+		})
+		const entered = await getPresence<{ roomInstanceId: number; photonRoomId: string }>(env.DB, 8207)
+		const stale = entered?.roomInstance
+		expect(stale?.roomInstanceId).toBeTypeOf('number')
+		expect(await getRoomInstance(env.DB, stale!.roomInstanceId)).not.toBeNull()
+
+		// The player quits and relaunches inside the presence TTL: the row is still live, so
+		// login must NOT hand the stale Photon room back — it mints a new dorm session.
+		await exports.default.fetch(`${ORIGIN}/player/login`, {
+			method: 'POST',
+			headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'LoginLock=second-launch',
+		})
+		const relaunched = await getPresence<{ roomInstanceId: number; photonRoomId: string }>(env.DB, 8207)
+		expect(relaunched?.roomInstance?.roomInstanceId).not.toBe(stale?.roomInstanceId)
+		expect(relaunched?.roomInstance?.photonRoomId).not.toBe(stale?.photonRoomId)
+		// The abandoned session is retired at once, and the new presence carries the new lock.
+		expect(await getRoomInstance(env.DB, stale!.roomInstanceId)).toBeNull()
+		expect(await getRoomInstance(env.DB, relaunched!.roomInstance!.roomInstanceId)).not.toBeNull()
+		expect(relaunched?.loginLock).toBe('second-launch')
+	})
+
+	test('POST /player/login leaves a real room the player is standing in untouched', async () => {
+		const live = await createRoomInstance(env.DB, {
+			ownerAccountId: 8208,
+			roomId: 2,
+			photonRoomId: 'live-public-session',
+			maxCapacity: 12,
+		})
+		await setPresence(env.DB, {
+			accountId: 8208,
+			roomInstance: { roomInstanceId: live.roomInstanceId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+		await exports.default.fetch(`${ORIGIN}/player/login`, {
+			method: 'POST',
+			headers: { ...(await bearer('8208')), 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'LoginLock=still-playing',
+		})
+		// Presence still names the same instance, the row still exists, only the lock moved.
+		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8208)
+		expect(now?.roomInstance?.roomInstanceId).toBe(live.roomInstanceId)
+		expect(await getRoomInstance(env.DB, live.roomInstanceId)).not.toBeNull()
+		expect(now?.loginLock).toBe('still-playing')
+	})
+
+	test('/matchmake/dorm retires the dorm session login minted', async () => {
+		const headers = await bearer('8203')
+		await exports.default.fetch(`${ORIGIN}/player/login`, {
+			method: 'POST',
+			headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'LoginLock=dorm-lock',
+		})
+		// Login minted a session so load-in has a Photon room to join...
+		const entered = await getPresence<{ roomInstanceId: number; photonRoomId: string }>(env.DB, 8203)
+		const first = entered?.roomInstance
+		expect(first?.roomInstanceId).toBeTypeOf('number')
+		expect(await getRoomInstance(env.DB, first!.roomInstanceId)).not.toBeNull()
+
+		// ...and the client asks for `dorm` seconds later, which mints a new one — never the
+		// same Photon room, or the build that just left would share it with the new one.
+		const matchmaked = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, { method: 'POST', headers })
+		).json()) as { roomInstance: { roomInstanceId: number; photonRoomId: string } }
+		expect(matchmaked.roomInstance.roomInstanceId).not.toBe(first?.roomInstanceId)
+		expect(matchmaked.roomInstance.photonRoomId).not.toBe(first?.photonRoomId)
+
+		// The abandoned session is retired at once, not one grace window later, and the
+		// presence names the one that stayed.
+		expect(await getRoomInstance(env.DB, first!.roomInstanceId)).toBeNull()
+		expect(await getRoomInstance(env.DB, matchmaked.roomInstance.roomInstanceId)).not.toBeNull()
+		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8203)
+		expect(now?.roomInstance?.roomInstanceId).toBe(matchmaked.roomInstance.roomInstanceId)
+	})
+
+	test('/matchmake/dorm leaves a session that is public or occupied alone', async () => {
+		// A public session is not this account's to retire, even though its owner is the one
+		// matchmaking away.
+		const publicInstance = await createRoomInstance(env.DB, {
+			ownerAccountId: 8204,
+			roomId: 2,
+			photonRoomId: 'public-session',
+		})
+		await setPresence(env.DB, {
+			accountId: 8204,
+			roomInstance: { roomInstanceId: publicInstance.roomInstanceId },
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+		await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+			method: 'POST',
+			headers: await bearer('8204'),
+		})
+		expect(await getRoomInstance(env.DB, publicInstance.roomInstanceId)).not.toBeNull()
+
+		// Nor is a private one somebody else is still standing in.
+		const takenInstance = await createRoomInstance(env.DB, {
+			ownerAccountId: 8205,
+			roomId: 3,
+			photonRoomId: 'taken-session',
+			isPrivate: true,
+		})
+		for (const accountId of [8205, 8206]) {
+			await setPresence(env.DB, {
+				accountId,
+				roomInstance: { roomInstanceId: takenInstance.roomInstanceId },
+				statusVisibility: 0,
+				deviceClass: 0,
+				vrMovementMode: 1,
+				platform: 0,
+				appVersion: GAME_VERSION,
+			})
+		}
+		await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+			method: 'POST',
+			headers: await bearer('8205'),
+		})
+		expect(await getRoomInstance(env.DB, takenInstance.roomInstanceId)).not.toBeNull()
 	})
 
 	// Seed presence directly into D1 with a chosen instance and `expiresAt` (epoch

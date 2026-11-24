@@ -477,6 +477,39 @@ export async function deleteEmptyRoomInstances(
 }
 
 /**
+ * Delete ONE private instance by id when it belongs to `ownerAccountId` and no live
+ * presence names it — the dorm session a player leaves behind when matchmaking mints
+ * their next one. Answers whether a row was deleted.
+ *
+ * The three conditions are the guardrail, not politeness: a public instance, an instance
+ * owned by someone else, or one that still has a player in it is never touched here — a
+ * room's session is not this account's to retire, and deleting one out from under a
+ * player would strand them in an instance the server no longer knows about. A dorm is
+ * private and single-owner by construction, which is why an abandoned one can go at once
+ * instead of waiting out {@link EMPTY_INSTANCE_GRACE_SECONDS} for the cron sweep.
+ */
+export async function deleteAbandonedPrivateInstance(
+	db: D1Database,
+	id: number,
+	ownerAccountId: number
+): Promise<boolean> {
+	const { results } = await db
+		.prepare(
+			`DELETE FROM room_instance
+			 WHERE id = ?1
+			   AND json_extract(data, '$.ownerAccountId') = ?2
+			   AND json_extract(data, '$.isPrivate') = 1
+			   AND NOT EXISTS (
+			     SELECT 1 FROM presence WHERE presence.room_instance_id = room_instance.id
+			   )
+			 RETURNING id`
+		)
+		.bind(id, ownerAccountId)
+		.all<{ id: number }>()
+	return results.length > 0
+}
+
+/**
  * Delete EVERY instance of a room, occupied or not — the staff "Clear instances" button
  * for a room whose sessions are stuck. Presence is left alone: a player still in a
  * deleted instance keeps their row until it expires or they move, and their next
