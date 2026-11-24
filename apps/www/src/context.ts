@@ -5,6 +5,12 @@ import type { NotificationsHub } from '../../notify/src/notifications-hub'
 export type Env = SharedHonoEnv & {
 	/** Base domain the auth/accounts hosts are derived from (see wrangler.jsonc). */
 	DOMAIN: string
+	/**
+	 * The same `SUBDOMAINS` JSON `ns` applies, so the hosts `/api/config` hands the SPA
+	 * follow the operator's overrides (see src/upstream.ts). An operator serving `cdn` from
+	 * `r2-cdn.<DOMAIN>` would otherwise get a site linking a host nothing is deployed on.
+	 */
+	SUBDOMAINS: string
 	/** Static-asset fetcher for the built React SPA (see wrangler.jsonc `assets`). */
 	ASSETS: Fetcher
 	/**
@@ -44,6 +50,14 @@ export type Env = SharedHonoEnv & {
 	 */
 	BAN_EVASION_MATCH?: string
 	/**
+	 * The account the AI moderation bot files its reports as, injected from
+	 * RECFLARE_AI_MODERATION_ID. The bot writes its report details as markdown, so the staff
+	 * panel renders the details of ITS reports as markdown and everyone else's as plain text
+	 * (a player's details are not markdown, and rendering them so would mangle a stray `*`).
+	 * Unset means no account's reports are rendered.
+	 */
+	AI_MODERATION_ID?: string | number
+	/**
 	 * The signup token grant — the same knob `econ` reads, injected into every worker from
 	 * RECFLARE_STARTING_TOKENS at deploy. www needs it for a staff token gift, which seeds a
 	 * never-touched balance with the signup grant before crediting, exactly as econ does; a
@@ -64,7 +78,9 @@ export type Env = SharedHonoEnv & {
 	/**
 	 * The most RecCenterTokens one staff token gift can carry (see src/staff.ts). A typo guard
 	 * rather than a policy, since a credit can't be taken back. Unset means
-	 * DEFAULT_MAX_TOKEN_GIFT (10,000).
+	 * DEFAULT_MAX_TOKEN_GIFT (10,000). A DEVELOPER's gift is capped at the fixed
+	 * DEVELOPER_MAX_TOKEN_GIFT (100,000) instead — and since the gift is developer-only, that is
+	 * the cap in force; this one is for a moderator, should the gift ever open to them.
 	 */
 	MAX_TOKEN_GIFT?: string | number
 	/**

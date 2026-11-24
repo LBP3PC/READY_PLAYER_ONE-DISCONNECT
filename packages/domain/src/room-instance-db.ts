@@ -180,11 +180,9 @@ export async function createRoomInstance(
 	db: D1Database,
 	input: NewRoomInstance
 ): Promise<RoomInstanceDto> {
-	const idRow = await db
-		.prepare(`SELECT COALESCE(MAX(id), ${ID_BASE}) + 1 AS next FROM room_instance`)
-		.first<{ next: number }>()
 	const stored: StoredRoomInstance = {
-		roomInstanceId: idRow?.next ?? ID_BASE + 1,
+		// Assigned by the INSERT below; a placeholder until it answers.
+		roomInstanceId: 0,
 		ownerAccountId: input.ownerAccountId,
 		roomId: input.roomId,
 		subRoomId: input.subRoomId ?? 0,
@@ -208,10 +206,22 @@ export async function createRoomInstance(
 		gameVersion: gameBuild(input.gameVersion) ?? '',
 		createdAt: new Date().toISOString(),
 	}
-	await db
-		.prepare('INSERT INTO room_instance (data) VALUES (?1)')
+	// The id is allocated INSIDE the insert, as one statement. Reading `MAX(id) + 1` first
+	// and inserting second let two matchmakes that overlapped read the same number, and the
+	// slower one failed the unique index (`UNIQUE constraint failed: room_instance.id`) —
+	// a 500 on a matchmake. D1 runs one statement at a time, so allocate-and-insert in a
+	// single statement cannot interleave.
+	const row = await db
+		.prepare(
+			`INSERT INTO room_instance (data)
+			 SELECT json_set(?1, '$.roomInstanceId',
+			   (SELECT COALESCE(MAX(id), ${ID_BASE}) + 1 FROM room_instance))
+			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+		)
 		.bind(JSON.stringify(stored))
-		.run()
+		.first<{ id: number }>()
+	if (!row) throw new Error('room_instance insert returned no id')
+	stored.roomInstanceId = row.id
 	return toDto(stored)
 }
 
@@ -529,11 +539,50 @@ export async function deleteRoomInstancesByRoom(db: D1Database, roomId: number):
 }
 
 /**
- * The oldest joinable public instance of a room (not private, not full, joins
+ * Take every instance of a room out of matchmaking, ahead of deleting it — set to `Ignore`,
+ * which both instance searches skip — and return their ids. The instance clear does this
+ * BEFORE re-matchmaking the players out of them: deleted first, their ids could be handed
+ * straight back out ({@link createRoomInstance} allocates `MAX(id) + 1`), and a player
+ * "moved" to an instance with the id they were already in looks to the client like no move.
+ */
+export async function retireRoomInstances(db: D1Database, roomId: number): Promise<number[]> {
+	const { results } = await db
+		.prepare(
+			`UPDATE room_instance SET data = json_set(data, '$.matchmakingPolicy', ?2)
+			 WHERE room_id = ?1
+			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+		)
+		.bind(roomId, MatchmakingPolicy.Ignore)
+		.all<{ id: number }>()
+	return results.map((r) => r.id)
+}
+
+/** Delete the named instances; returns the ids actually deleted. */
+export async function deleteRoomInstances(db: D1Database, ids: number[]): Promise<number[]> {
+	if (ids.length === 0) return []
+	const { results } = await db
+		.prepare(
+			`DELETE FROM room_instance WHERE id IN (SELECT value FROM json_each(?1))
+			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+		)
+		.bind(JSON.stringify(ids))
+		.all<{ id: number }>()
+	return results.map((r) => r.id)
+}
+
+/**
+ * The most popular joinable public instance of a room (not private, not full, joins
  * enabled, not already in progress unless `joinInProgress`, not set to `Ignore`) that is running `gameVersion`,
  * or null when there's none to join. Used by matchmaking to reuse an existing instance
  * before creating a new one. An instance set to `Avoid` is a candidate, but ranks behind
- * every `Default` one however old it is (see {@link MatchmakingPolicy}).
+ * every `Default` one however busy it is (see {@link MatchmakingPolicy}).
+ *
+ * Within a policy (and the not-started-before-in-progress tier below), the instance with
+ * the most LIVE players — unexpired `presence` rows — wins, and the oldest breaks a tie.
+ * Players are gathered where the people are rather than spread across whichever instance
+ * happens to be oldest; `is_full` caps it, so the busiest fills and the next busiest takes
+ * the overflow. A player who wants a quieter one changes instance, which re-matchmakes
+ * with their current instance excluded and so lands them in the next one down.
  *
  * The build is part of the search, not a detail of it — which is why it's a required
  * argument rather than an optional filter a caller can forget. Two builds in one Photon
@@ -576,9 +625,10 @@ export async function getJoinableInstance(
 	subRoomId?: number,
 	excludeInstanceId?: number,
 	eventId = 0,
-	joinInProgress = false
+	joinInProgress = false,
+	now = Math.floor(Date.now() / 1000)
 ): Promise<RoomInstanceDto | null> {
-	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', eventId]
+	const binds: Array<number | string> = [roomId, gameBuild(gameVersion) ?? '', eventId, now]
 	const filters: string[] = []
 	if (subRoomId !== undefined) {
 		binds.push(subRoomId)
@@ -595,7 +645,11 @@ export async function getJoinableInstance(
 			   AND is_private = 0 AND is_full = 0 AND join_disabled = 0
 			   ${joinInProgress ? '' : 'AND is_in_progress = 0'}
 			   AND matchmaking_policy != ${MatchmakingPolicy.Ignore} ${filters.join(' ')}
-			 ORDER BY matchmaking_policy, is_in_progress, id LIMIT 1`
+			 ORDER BY matchmaking_policy, is_in_progress, (
+			   SELECT COUNT(*) FROM presence
+			    WHERE presence.room_instance_id = room_instance.id AND presence.expires_at > ?4
+			 ) DESC, id
+			 LIMIT 1`
 		)
 		.bind(...binds)
 		.first<{ data: string }>()

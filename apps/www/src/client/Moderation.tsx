@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+
+import { PlatformType } from '@repo/domain/src/enums'
 
 import { KickReportCategory } from '../../../notify/src/notification-payloads'
-import { accountIdForUsername, call, isAdmin, useAction, usernamesFor } from './api'
+import { accountIdForUsername, call, isAdmin, useAction, usernamesFor, where } from './api'
 
+import type { ReactNode } from 'react'
 import type { ReportKind } from '../../../api/src/reports-db'
 import type { PublicAccount } from './api'
 
@@ -54,6 +59,7 @@ type View =
 	| { kind: 'tab'; tab: Tab }
 	| { kind: 'player'; playerId: number }
 	| { kind: 'ban'; reportId: number }
+	| { kind: 'report'; reportId: number }
 
 function viewForPath(path: string): View {
 	const rest = path.replace(/^\/moderation\/?/, '').replace(/\/$/, '')
@@ -64,6 +70,9 @@ function viewForPath(path: string): View {
 
 	const ban = /^reports\/(\d+)\/ban$/.exec(rest)
 	if (ban) return { kind: 'ban', reportId: Number.parseInt(ban[1]!, 10) }
+
+	const report = /^reports\/(\d+)$/.exec(rest)
+	if (report) return { kind: 'report', reportId: Number.parseInt(report[1]!, 10) }
 
 	// An unknown segment falls back to the queue rather than rendering nothing: these paths
 	// are typed and pasted, and a typo should land somewhere usable.
@@ -102,6 +111,11 @@ interface ReportRow {
 	 */
 	image_name?: string | null
 	/**
+	 * Whether `details` is markdown — true only for a report the AI moderation bot filed
+	 * (`AI_MODERATION_ID`, decided by `www`). Served on the single-report read alone.
+	 */
+	details_markdown?: boolean
+	/**
 	 * Who lifted the ban that once stood on this row, and when — null until one is lifted,
 	 * and cleared again by a re-ban. A lift wipes the four ban columns, so this pair is the
 	 * only thing on the row that says a colleague decided this player belongs back in the
@@ -131,12 +145,35 @@ interface ReportedPlayerTally {
 	bannedNow: boolean
 }
 
-/** An account a ban would also reach, and what links it — see `linkedAccounts`. */
+/** An account a ban would also reach, and what links it — see `linkedAccountsHandler`. */
 interface LinkedAccount {
 	accountId: number
 	username: string | null
-	via: 'platform' | 'ip'
-	value: string
+	/** Which arm(s) matched — both when the account shares a login AND an address. */
+	via: Array<'platform' | 'ip'>
+	/** Every platform identity on the account, not only the shared one. */
+	platforms: Array<{ platform: number; platformId: string }>
+	signupIp: string | null
+	lastLoginIp: string | null
+	/** Every address the account has been seen from, most recent first. */
+	ips: Array<{
+		ip: string
+		/** ISO 3166-1 alpha-2 (`T1` = Tor), or null when unknown. */
+		country: string | null
+		firstSeen: string
+		lastSeen: string
+		hits: number
+	}>
+}
+
+/**
+ * A `PlatformType` as a moderator reads it. Walks the enum rather than keeping a second
+ * table, so a platform added there shows up here by name; a number the enum doesn't know
+ * is shown as itself rather than hidden.
+ */
+function platformName(platform: number): string {
+	const entry = Object.entries(PlatformType).find(([, value]) => value === platform)
+	return entry ? entry[0] : `platform ${platform}`
 }
 
 /**
@@ -199,6 +236,14 @@ function when(iso: string | null): string {
 	return new Date(parsed).toISOString().slice(0, 16) + 'Z'
 }
 
+/** Just the UTC date (`2026-09-25`) — for tables, where the full time is on the view page. */
+function day(iso: string | null): string {
+	if (iso === null) return '—'
+	const parsed = Date.parse(iso)
+	if (Number.isNaN(parsed)) return iso
+	return new Date(parsed).toISOString().slice(0, 10)
+}
+
 /**
  * What a ban's expiry says on screen. A null expiry is permanent, not missing — the two
  * read identically as an empty cell, and confusing them is the difference between a
@@ -220,7 +265,15 @@ const banLifted = (report: ReportRow): boolean => report.banned !== 1 && report.
  * rather than straight back to the ban button. Just the who — when it was lifted is on
  * the row (`unbanned_at`) but not worth the width in a table cell.
  */
-function LiftedBan({ report, names }: { report: ReportRow; names: Map<number, PublicAccount> }) {
+function LiftedBan({
+	report,
+	names,
+	navigate,
+}: {
+	report: ReportRow
+	names: Map<number, PublicAccount>
+	navigate?: (to: string) => void
+}) {
 	return (
 		<>
 			<span className="badge mod-lifted">lifted</span>{' '}
@@ -229,7 +282,7 @@ function LiftedBan({ report, names }: { report: ReportRow; names: Map<number, Pu
 				{report.unbanned_by_player_id === null ? (
 					'staff'
 				) : (
-					<PlayerName id={report.unbanned_by_player_id} names={names} />
+					<PlayerName id={report.unbanned_by_player_id} names={names} navigate={navigate} />
 				)}
 			</span>
 		</>
@@ -301,15 +354,62 @@ function ReportKind({ report }: { report: ReportRow }) {
 }
 
 /**
+ * A `@name` that opens the player's public profile (`/user/<username>`), routed in-app the
+ * way `App`'s `Link` does. Only the username can address a profile, so a caller with
+ * nothing but an id has nothing to link to.
+ */
+function ProfileLink({
+	username,
+	navigate,
+	children,
+}: {
+	username: string
+	navigate: (to: string) => void
+	children: ReactNode
+}) {
+	const to = `/user/${encodeURIComponent(username)}`
+	return (
+		<a
+			href={to}
+			onClick={(e) => {
+				e.preventDefault()
+				navigate(to)
+			}}
+		>
+			{children}
+		</a>
+	)
+}
+
+/**
  * A player as `@name`. The id is in the title, not on screen: it costs width in every
  * cell of every table and staff can look it up when they need it. It IS shown while the
  * name is still loading or for an account with none, so a row is never nameless.
+ *
+ * Given `navigate`, the name links to the player's profile. Callers that render the name
+ * inside a `linkish` button (which opens the player's moderation page) leave it off: an
+ * anchor inside a button is invalid, and the button already goes somewhere.
  */
-function PlayerName({ id, names }: { id: number; names: Map<number, PublicAccount> }) {
+function PlayerName({
+	id,
+	names,
+	navigate,
+}: {
+	id: number
+	names: Map<number, PublicAccount>
+	navigate?: (to: string) => void
+}) {
 	const account = names.get(id)
+	const name = account?.username ? `@${account.username}` : <span className="muted">#{id}</span>
 	return (
 		<span className="mod-player" title={`#${id}`}>
-			{account?.username ? `@${account.username}` : <span className="muted">#{id}</span>}
+			{navigate && account?.username ? (
+				<ProfileLink username={account.username} navigate={navigate}>
+					{name}
+				</ProfileLink>
+			) : (
+				name
+			)}
 		</span>
 	)
 }
@@ -412,7 +512,8 @@ function BanSummary({
 	const match = data.blockedBy!
 	return (
 		<>
-			Blocked by the ban on <PlayerName id={match.bannedAccountId} names={names} /> (
+			Blocked by the ban on{' '}
+			<PlayerName id={match.bannedAccountId} names={names} navigate={navigate} /> (
 			<ReportLink report={ban} navigate={navigate} />, {categoryLabel(ban.report_category)} —{' '}
 			{expiry}), through {VIA_LABEL[match.via]}.
 		</>
@@ -435,10 +536,10 @@ export function PlayerBanStatus({
 	const history = (
 		<button
 			type="button"
-			className="linkish"
+			className="linkish accent"
 			onClick={() => navigate(`/moderation/players/${playerId}`)}
 		>
-			Moderation history
+			Moderation history →
 		</button>
 	)
 
@@ -506,6 +607,10 @@ export function ModerationPage({
 		(report: ReportRow) => navigate(`/moderation/reports/${report.id}/ban`),
 		[navigate]
 	)
+	const openReport = useCallback(
+		(report: ReportRow) => navigate(`/moderation/reports/${report.id}`),
+		[navigate]
+	)
 
 	if (account === undefined) {
 		return (
@@ -565,8 +670,10 @@ export function ModerationPage({
 				/>
 			) : view.kind === 'ban' ? (
 				<BanDialog reportId={view.reportId} navigate={navigate} />
+			) : view.kind === 'report' ? (
+				<ReportDetail reportId={view.reportId} navigate={navigate} onBan={openBan} />
 			) : (
-				<div className="workspace">
+				<div className="workspace mod-workspace">
 					<nav className="vtabs">
 						{TABS.map((t) => (
 							<button
@@ -593,6 +700,7 @@ export function ModerationPage({
 								navigate={navigate}
 								onOpenPlayer={openPlayer}
 								onBan={openBan}
+								onView={openReport}
 								onChanged={changed}
 							/>
 						) : view.tab === 'bans' ? (
@@ -605,6 +713,7 @@ export function ModerationPage({
 							// `?player=` pre-fills who it's against — the Report link on a player's
 							// profile page lands here with it.
 							<FileReport
+								selfId={account.accountId}
 								initialPlayer={new URLSearchParams(search).get('player') ?? ''}
 								onFiled={openBan}
 							/>
@@ -689,6 +798,7 @@ function ReportQueue({
 						value={sinceDays}
 						onChange={(e) => navigate(queueUrl({ sinceDays: e.target.value }))}
 					>
+						<option value="1">Last day</option>
 						<option value="7">Last 7 days</option>
 						<option value="30">Last 30 days</option>
 						<option value="90">Last 90 days</option>
@@ -765,6 +875,11 @@ function ReportQueue({
  * `from`/`to` are the `YYYY-MM-DD` a date input gives, converted to instants only when the
  * request goes out; keeping the URL in the input's own format is what lets a bookmarked
  * search repopulate the boxes exactly as they were typed.
+ *
+ * `sinceDays` is the quick window — "the last day" — kept as a day count (the queue's
+ * spelling) rather than resolved to a date, so a bookmarked "last day" search is still the
+ * last day when it is opened tomorrow. It and the typed dates are exclusive: picking one
+ * clears the other, so the URL never says two different things about the window.
  */
 interface SearchFilters {
 	reportedPlayerId: string
@@ -772,9 +887,18 @@ interface SearchFilters {
 	reportCategory: string
 	kind: string
 	banned: string
+	sinceDays: string
 	from: string
 	to: string
 }
+
+const QUICK_WINDOWS: Array<{ label: string; days: string }> = [
+	{ label: 'Any time', days: '' },
+	{ label: 'Last day', days: '1' },
+	{ label: 'Last 7 days', days: '7' },
+	{ label: 'Last 30 days', days: '30' },
+	{ label: 'Last 90 days', days: '90' },
+]
 
 const EMPTY_FILTERS: SearchFilters = {
 	reportedPlayerId: '',
@@ -782,6 +906,7 @@ const EMPTY_FILTERS: SearchFilters = {
 	reportCategory: '',
 	kind: '',
 	banned: '',
+	sinceDays: '',
 	from: '',
 	to: '',
 }
@@ -796,6 +921,7 @@ function filtersFromSearch(search: string): SearchFilters {
 		reportCategory: read('reportCategory'),
 		kind: read('kind'),
 		banned: read('banned'),
+		sinceDays: read('sinceDays'),
 		from: read('from'),
 		to: read('to'),
 	}
@@ -836,6 +962,7 @@ function ReportSearch({
 	navigate,
 	onOpenPlayer,
 	onBan,
+	onView,
 	onChanged,
 }: {
 	search: string
@@ -843,6 +970,7 @@ function ReportSearch({
 	navigate: (to: string) => void
 	onOpenPlayer: (id: number) => void
 	onBan: (report: ReportRow) => void
+	onView: (report: ReportRow) => void
 	onChanged: () => void
 }) {
 	const applied = filtersFromSearch(search)
@@ -864,6 +992,12 @@ function ReportSearch({
 	if (applied.reportCategory !== '') params.set('reportCategory', applied.reportCategory)
 	if (applied.kind !== '') params.set('kind', applied.kind)
 	if (applied.banned !== '') params.set('banned', applied.banned)
+	// The quick window is a rolling span back from now — "the last day" is the last 24
+	// hours, not since midnight, which is what a moderator checking in on a player means.
+	const sinceDays = Number.parseInt(applied.sinceDays, 10)
+	if (sinceDays > 0) {
+		params.set('from', new Date(Date.now() - sinceDays * 24 * 60 * 60 * 1000).toISOString())
+	}
 	// A date input gives a bare `YYYY-MM-DD`, so the window is sent as local midnights,
 	// which is what the moderator meant by it. `to` is EXCLUSIVE on the server, so the day
 	// typed there is included only by pushing the bound to the next midnight.
@@ -972,11 +1106,24 @@ function ReportSearch({
 					</select>
 				</label>
 				<label>
+					Within
+					<select
+						value={form.sinceDays}
+						onChange={(e) => setForm({ ...form, sinceDays: e.target.value, from: '', to: '' })}
+					>
+						{QUICK_WINDOWS.map((w) => (
+							<option key={w.days} value={w.days}>
+								{w.label}
+							</option>
+						))}
+					</select>
+				</label>
+				<label>
 					From
 					<input
 						type="date"
 						value={form.from}
-						onChange={(e) => setForm({ ...form, from: e.target.value })}
+						onChange={(e) => setForm({ ...form, sinceDays: '', from: e.target.value })}
 					/>
 				</label>
 				<label>
@@ -984,7 +1131,7 @@ function ReportSearch({
 					<input
 						type="date"
 						value={form.to}
-						onChange={(e) => setForm({ ...form, to: e.target.value })}
+						onChange={(e) => setForm({ ...form, sinceDays: '', to: e.target.value })}
 					/>
 				</label>
 				<div className="mod-filter-actions">
@@ -1017,6 +1164,7 @@ function ReportSearch({
 						names={names}
 						onOpenPlayer={onOpenPlayer}
 						onBan={onBan}
+						onView={onView}
 						onChanged={onChanged}
 					/>
 					{/* Paging is navigation, so each page is its own history entry: Back walks
@@ -1057,13 +1205,19 @@ function ReportTable({
 	names,
 	onOpenPlayer,
 	onBan,
+	onView,
 	onChanged,
+	navigate,
 }: {
 	reports: ReportRow[]
 	names: Map<number, PublicAccount>
 	onOpenPlayer?: (id: number) => void
 	onBan: (report: ReportRow) => void
+	/** Opens the report's own page, where the details are rendered whole. */
+	onView: (report: ReportRow) => void
 	onChanged: () => void
+	/** Links each name to its profile — where the table isn't already opening players. */
+	navigate?: (to: string) => void
 }) {
 	return (
 		<div className="mod-scroll">
@@ -1085,7 +1239,7 @@ function ReportTable({
 					{reports.map((report) => (
 						<tr key={report.id}>
 							<td>{report.id}</td>
-							<td>{when(report.created_at)}</td>
+							<td title={when(report.created_at)}>{day(report.created_at)}</td>
 							<td>
 								{onOpenPlayer ? (
 									<button
@@ -1095,20 +1249,20 @@ function ReportTable({
 										<PlayerName id={report.reported_player_id} names={names} />
 									</button>
 								) : (
-									<PlayerName id={report.reported_player_id} names={names} />
+									<PlayerName id={report.reported_player_id} names={names} navigate={navigate} />
 								)}
 							</td>
 							<td>
-								<PlayerName id={report.reporter_player_id} names={names} />
+								<PlayerName id={report.reporter_player_id} names={names} navigate={navigate} />
 							</td>
 							<td>
 								<ReportKind report={report} />
 							</td>
 							<td>{categoryLabel(report.report_category)}</td>
-							{/* The reporter's own words, untruncated in the title so a long
-							    description is readable without leaving the table. */}
-							<td className="mod-details" title={report.details ?? ''}>
-								{report.details ?? <span className="muted">none given</span>}
+							{/* The reporter's own words on one line; the report's page renders
+							    them whole, as markdown. */}
+							<td className="mod-details">
+								<DetailsPreview report={report} />
 							</td>
 							<td>
 								{report.banned === 1 ? (
@@ -1119,13 +1273,21 @@ function ReportTable({
 									<span className="muted">—</span>
 								)}
 							</td>
-							<td>
+							<td className="mod-actions">
+								<button className="linkish" onClick={() => onView(report)}>
+									View
+								</button>
 								{report.banned === 1 ? (
 									<LiftBanButton report={report} onDone={onChanged} />
 								) : (
-									<button className="linkish" onClick={() => onBan(report)}>
-										{banLifted(report) ? 'Ban again…' : 'Ban…'}
-									</button>
+									<>
+										<button className="linkish accent" onClick={() => onBan(report)}>
+											{banLifted(report) ? 'Ban again' : 'Ban'}
+										</button>
+										{/* Not offered while a ban sits on the row: the ban lives on the
+										    report, so the server refuses until it is lifted. */}
+										<DeleteReportButton report={report} onDone={onChanged} />
+									</>
 								)}
 							</td>
 						</tr>
@@ -1133,6 +1295,180 @@ function ReportTable({
 				</tbody>
 			</table>
 		</div>
+	)
+}
+
+/**
+ * A report's details as the tables show them: the raw text on ONE line, cut off with an
+ * ellipsis by CSS (`.mod-details-line`) and whole in the hover title; the report's page
+ * (the row's View) is where it is read properly. Raw rather than rendered — markdown cut
+ * mid-way renders as broken markup.
+ */
+function DetailsPreview({ report }: { report: ReportRow }) {
+	if (!report.details) return <span className="muted">none given</span>
+	return (
+		<span className="mod-details-line" title={report.details}>
+			{report.details}
+		</span>
+	)
+}
+
+/**
+ * A report's details rendered as markdown — only ever the AI moderation bot's (see
+ * `details_markdown`).
+ *
+ * The text is a PLAYER's, shown to staff, so it is rendered without raw HTML (react-markdown
+ * builds React elements and never injects markup; its URL filter drops `javascript:` and the
+ * like). Images are shown as links rather than loaded: loading one would have every
+ * moderator's browser fetch whatever address the reporter chose.
+ */
+function ReportDetails({ details }: { details: string }) {
+	return (
+		<div className="mod-markdown">
+			<Markdown
+				remarkPlugins={[remarkGfm]}
+				components={{
+					a: ({ href, children }) => (
+						<a href={href} target="_blank" rel="noreferrer noopener">
+							{children}
+						</a>
+					),
+					img: ({ src, alt }) =>
+						typeof src === 'string' && src !== '' ? (
+							<a href={src} target="_blank" rel="noreferrer noopener">
+								[image{alt ? `: ${alt}` : ''}]
+							</a>
+						) : (
+							<>[image{alt ? `: ${alt}` : ''}]</>
+						),
+				}}
+			>
+				{details}
+			</Markdown>
+		</div>
+	)
+}
+
+/**
+ * One report on its own page (`/moderation/reports/:id`): everything on the row, with the
+ * details rendered as markdown, and the same actions the tables offer. Read from the
+ * server rather than handed down, so the URL can be pasted to a colleague.
+ */
+function ReportDetail({
+	reportId,
+	navigate,
+	onBan,
+}: {
+	reportId: number
+	navigate: (to: string) => void
+	onBan: (report: ReportRow) => void
+}) {
+	const [revision, setRevision] = useState(0)
+	const { data: report, error } = useStaffData<ReportRow>(`/api/staff/reports/${reportId}`, [
+		revision,
+	])
+	const names = useNames(
+		report
+			? [
+					report.reported_player_id,
+					report.reporter_player_id,
+					report.banned_by_player_id ?? 0,
+					report.unbanned_by_player_id ?? 0,
+				]
+			: []
+	)
+
+	if (error !== '') {
+		return (
+			<section className="card">
+				<BackLink navigate={navigate} label="Back to the tables" />
+				<p className="error">{error}</p>
+			</section>
+		)
+	}
+	if (report === null) {
+		return (
+			<section className="card">
+				<p className="muted">Loading report #{reportId}…</p>
+			</section>
+		)
+	}
+
+	const openPlayer = (id: number) => navigate(`/moderation/players/${id}`)
+	return (
+		<section className="card">
+			<BackLink navigate={navigate} label="Back to the tables" />
+			<h2>Report #{report.id}</h2>
+			<dl className="mod-report-facts">
+				<dt>Against</dt>
+				<dd>
+					<button className="linkish" onClick={() => openPlayer(report.reported_player_id)}>
+						<PlayerName id={report.reported_player_id} names={names} />
+					</button>
+				</dd>
+				<dt>By</dt>
+				<dd>
+					<button className="linkish" onClick={() => openPlayer(report.reporter_player_id)}>
+						<PlayerName id={report.reporter_player_id} names={names} />
+					</button>
+				</dd>
+				<dt>Filed</dt>
+				<dd>{when(report.created_at)}</dd>
+				<dt>Kind</dt>
+				<dd>
+					<ReportKind report={report} />
+				</dd>
+				<dt>Category</dt>
+				<dd>{categoryLabel(report.report_category)}</dd>
+				{report.room_id !== null && (
+					<>
+						<dt>Room</dt>
+						<dd>
+							#{report.room_id}
+							{report.room_instance_type ? ` (${report.room_instance_type})` : ''}
+						</dd>
+					</>
+				)}
+				<dt>Ban</dt>
+				<dd>
+					{report.banned === 1 ? (
+						<span className="badge mod-banned">{expiryLabel(report)}</span>
+					) : banLifted(report) ? (
+						<LiftedBan report={report} names={names} navigate={navigate} />
+					) : (
+						<span className="muted">None</span>
+					)}
+				</dd>
+			</dl>
+
+			<h3>Details</h3>
+			{/* Markdown only for the AI moderation bot's reports; a player's details are plain
+			    text, and rendering them as markdown would mangle a stray `*` or `#`. */}
+			{report.details && report.details_markdown ? (
+				<ReportDetails details={report.details} />
+			) : report.details ? (
+				<p className="mod-plain-details">{report.details}</p>
+			) : (
+				<p className="muted">None given.</p>
+			)}
+
+			<div className="mod-filter-actions">
+				{report.banned === 1 ? (
+					<LiftBanButton report={report} onDone={() => setRevision((n) => n + 1)} />
+				) : (
+					<>
+						<button type="button" className="primary" onClick={() => onBan(report)}>
+							{banLifted(report) ? 'Ban again' : 'Ban'}
+						</button>
+						{/* Deleted, the page has nothing left to show, so it goes to the player. */}
+						<DeleteReportButton
+							report={report}
+							onDone={() => navigate(`/moderation/players/${report.reported_player_id}`)}
+						/>
+					</>
+				)}
+			</div>
+		</section>
 	)
 }
 
@@ -1160,6 +1496,33 @@ function LiftBanButton({ report, onDone }: { report: ReportRow; onDone: () => vo
 				}
 			>
 				{pending ? 'Lifting…' : 'Lift ban'}
+			</button>
+			{error && <p className="error">{error}</p>}
+		</>
+	)
+}
+
+/**
+ * Delete a frivolous report. Confirmed first, like the lift beside it — it is one click in a
+ * row of them, and the report doesn't come back without digging it out of the audit log.
+ */
+function DeleteReportButton({ report, onDone }: { report: ReportRow; onDone: () => void }) {
+	const { pending, error, run } = useAction()
+	return (
+		<>
+			<button
+				className="linkish danger"
+				disabled={pending}
+				onClick={() =>
+					void run(async () => {
+						if (!confirm(`Delete report #${report.id}? This can't be undone from here.`)) return ''
+						await call(`/api/staff/reports/${report.id}`, { method: 'DELETE', authed: true })
+						onDone()
+						return ''
+					})
+				}
+			>
+				{pending ? 'Deleting…' : 'Delete'}
 			</button>
 			{error && <p className="error">{error}</p>}
 		</>
@@ -1286,7 +1649,7 @@ function PlayerHistory({
 		data?.blockedBy?.bannedAccountId ?? 0,
 	])
 	// The most recent lift, if any — it is the thing a moderator about to ban needs to know
-	// first, since the report rows below say "Ban again…" and the reason is up here.
+	// first, since the report rows below say "Ban again" and the reason is up here.
 	const lastLifted = reports
 		.filter(banLifted)
 		.sort((a, b) => (a.unbanned_at! < b.unbanned_at! ? 1 : -1))[0]
@@ -1296,7 +1659,7 @@ function PlayerHistory({
 			<section className="card">
 				<BackLink navigate={navigate} label="Back to the tables" />
 				<h2>
-					<PlayerName id={playerId} names={names} />
+					<PlayerName id={playerId} names={names} navigate={navigate} />
 				</h2>
 				{error && <p className="error">{error}</p>}
 				{data === null ? (
@@ -1315,8 +1678,9 @@ function PlayerHistory({
 						</p>
 						{lastLifted !== undefined && (
 							<p className="mod-lifted-note">
-								<LiftedBan report={lastLifted} names={names} /> — on report #{lastLifted.id} for{' '}
-								{categoryLabel(lastLifted.report_category)}. Check with them before banning again.
+								<LiftedBan report={lastLifted} names={names} navigate={navigate} /> — on report #
+								{lastLifted.id} for {categoryLabel(lastLifted.report_category)}. Check with them
+								before banning again.
 							</p>
 						)}
 					</>
@@ -1327,7 +1691,7 @@ function PlayerHistory({
 				)}
 			</section>
 
-			<LinkedAccountsPanel playerId={playerId} />
+			<LinkedAccountsPanel playerId={playerId} navigate={navigate} />
 
 			<section className="card">
 				<h2>Reports</h2>
@@ -1338,7 +1702,9 @@ function PlayerHistory({
 						reports={reports}
 						names={names}
 						onBan={onBan}
+						onView={(report) => navigate(`/moderation/reports/${report.id}`)}
 						onChanged={() => setOwnRevision((n) => n + 1)}
+						navigate={navigate}
 					/>
 				)}
 			</section>
@@ -1368,7 +1734,11 @@ function PlayerHistory({
 									<tr key={warning.id}>
 										<td>{when(warning.created_at)}</td>
 										<td>
-											<PlayerName id={warning.moderator_player_id} names={names} />
+											<PlayerName
+												id={warning.moderator_player_id}
+												names={names}
+												navigate={navigate}
+											/>
 										</td>
 										<td>{categoryLabel(warning.report_category)}</td>
 										<td>{warning.display_reason ?? <span className="muted">—</span>}</td>
@@ -1385,6 +1755,15 @@ function PlayerHistory({
 }
 
 /**
+ * " · last <date>" for an address's last-seen time, or nothing when there is none to show: a
+ * row backfilled from an account that recorded no login time carries an empty one.
+ */
+function seenOn(iso: string): string {
+	const at = new Date(iso)
+	return Number.isNaN(at.getTime()) ? '' : ` · last ${at.toLocaleDateString()}`
+}
+
+/**
  * Who ELSE a ban on this player would block.
  *
  * The IP arm is coarse by design — households, NAT, campus and carrier networks put
@@ -1392,9 +1771,16 @@ function PlayerHistory({
  * trade is the operator's to make, but it should be made with this list in front of them
  * rather than discovered from a support ticket.
  */
-function LinkedAccountsPanel({ playerId }: { playerId: number }) {
+function LinkedAccountsPanel({
+	playerId,
+	navigate,
+}: {
+	playerId: number
+	navigate: (to: string) => void
+}) {
 	const { data, error } = useStaffData<{
 		arms: { ip: boolean; platform: boolean }
+		self: LinkedAccount
 		linked: LinkedAccount[]
 	}>(`/api/staff/players/${playerId}/linked`)
 
@@ -1410,44 +1796,114 @@ function LinkedAccountsPanel({ playerId }: { playerId: number }) {
 		.filter(Boolean)
 		.join(' and ')
 
+	// The addresses this account has used, so a linked row's shared ones can be marked: an
+	// IP match is made on ANY address in either history, and the moderator should see which.
+	const selfIps = new Set(data.self.ips.map((entry) => entry.ip))
+
 	return (
 		<section className="card">
 			<h2>Who a ban would also reach</h2>
-			{arms === '' ? (
-				<p className="muted">
-					Ban-evasion matching is switched off on this server, so a ban reaches exactly the one
-					account.
-				</p>
-			) : data.linked.length === 0 ? (
-				<p className="muted">
-					No other account shares a {arms} with this one — a ban reaches only them.
-				</p>
-			) : (
-				<>
-					<p className="muted">
-						Evasion matching is on for {arms}. These accounts would be blocked too:
-					</p>
-					<ul className="mod-linked">
-						{data.linked.map((linked) => (
-							<li key={`${linked.via}-${linked.accountId}-${linked.value}`}>
-								<span className={`badge ${linked.via === 'platform' ? 'live' : ''}`}>
-									{linked.via === 'platform' ? 'Same platform login' : 'Same IP'}
-								</span>{' '}
-								{linked.username ? `@${linked.username}` : 'unknown'}
-								<span className="muted">
-									{' '}
-									#{linked.accountId} · {linked.value}
-								</span>
-							</li>
+			<p className="muted">
+				{arms === ''
+					? 'Ban-evasion matching is switched off on this server, so a ban reaches exactly the one account.'
+					: data.linked.length === 0
+						? `No other account shares a ${arms} with this one — a ban reaches only them.`
+						: `Evasion matching is on for ${arms}. The accounts below this one would be blocked too:`}
+			</p>
+			<div className="mod-scroll">
+				<table className="mod-table">
+					<thead>
+						<tr>
+							<th>Username</th>
+							<th>Platform</th>
+							<th>Platform ID</th>
+							<th>Signup IP</th>
+							<th>Last login IP</th>
+							<th>All IPs seen</th>
+						</tr>
+					</thead>
+					<tbody>
+						{[data.self, ...data.linked].map((row, i) => (
+							<tr key={row.accountId}>
+								<td>
+									{row.username ? (
+										<ProfileLink username={row.username} navigate={navigate}>
+											@{row.username}
+										</ProfileLink>
+									) : (
+										'unknown'
+									)}
+									<span className="muted"> #{row.accountId}</span>
+									{i === 0 && <span className="badge mod-via">This account</span>}
+									{row.via.includes('platform') && (
+										<span className="badge live mod-via">Same login</span>
+									)}
+									{row.via.includes('ip') && <span className="badge mod-via">Same IP</span>}
+								</td>
+								<td>
+									{row.platforms.length === 0 ? (
+										<span className="muted">—</span>
+									) : (
+										row.platforms.map((p) => (
+											<div key={`${p.platform}-${p.platformId}`}>{platformName(p.platform)}</div>
+										))
+									)}
+								</td>
+								<td>
+									{row.platforms.length === 0 ? (
+										<span className="muted">—</span>
+									) : (
+										row.platforms.map((p) => (
+											<div key={`${p.platform}-${p.platformId}`}>
+												<code>{p.platformId}</code>
+											</div>
+										))
+									)}
+								</td>
+								<td>
+									{row.signupIp ? <code>{row.signupIp}</code> : <span className="muted">—</span>}
+								</td>
+								<td>
+									{row.lastLoginIp ? (
+										<code>{row.lastLoginIp}</code>
+									) : (
+										<span className="muted">—</span>
+									)}
+								</td>
+								<td>
+									{row.ips.length === 0 ? (
+										<span className="muted">—</span>
+									) : (
+										row.ips.map((entry) => (
+											<div key={entry.ip} title={`First seen ${entry.firstSeen}`}>
+												<code>{entry.ip}</code>
+												{entry.country && (
+													<span className="muted" title="Country, per Cloudflare">
+														{' '}
+														{entry.country === 'T1' ? 'Tor' : entry.country}
+													</span>
+												)}
+												{i > 0 && selfIps.has(entry.ip) && (
+													<span className="badge mod-via">Shared</span>
+												)}
+												<span className="muted">
+													{' '}
+													{entry.hits}×{seenOn(entry.lastSeen)}
+												</span>
+											</div>
+										))
+									)}
+								</td>
+							</tr>
 						))}
-					</ul>
-					{data.arms.ip && (
-						<p className="muted">
-							An IP match is not proof of the same person. Households and shared networks look
-							identical to it.
-						</p>
-					)}
-				</>
+					</tbody>
+				</table>
+			</div>
+			{data.arms.ip && data.linked.length > 0 && (
+				<p className="muted">
+					An IP match is not proof of the same person. Households and shared networks look identical
+					to it.
+				</p>
 			)}
 		</section>
 	)
@@ -1461,13 +1917,17 @@ function LinkedAccountsPanel({ playerId }: { playerId: number }) {
  * it off. The reporter is the acting moderator, taken from the token; that is the record
  * of who raised it, which is why nothing marks these rows as staff-created.
  *
- * Hands the new report straight to the ban dialog, since filing one is almost always the
- * first half of banning somebody.
+ * Filed through the game's own report endpoint (`api` `POST /api/PlayerReporting/v3/create`),
+ * so a hand-written report is the same row by the same path as a player's. That endpoint
+ * answers the stored row as `value`, and the new report goes straight to the ban dialog,
+ * since filing one is almost always the first half of banning somebody.
  */
 function FileReport({
+	selfId,
 	initialPlayer,
 	onFiled,
 }: {
+	selfId: number
 	initialPlayer: string
 	onFiled: (report: ReportRow) => void
 }) {
@@ -1487,14 +1947,25 @@ function FileReport({
 				onSubmit={(e) => {
 					e.preventDefault()
 					void run(async () => {
-						const report = await call<ReportRow>('/api/staff/reports', {
-							authed: true,
-							json: {
-								reportedPlayerId: await playerIdFrom(player),
-								reportCategory: Number(category),
-								details: details.trim(),
-							},
-						})
+						const reportedPlayerId = await playerIdFrom(player)
+						// A mistake every time, and the ban it would justify locks the panel's own
+						// operator out of the game. The game endpoint doesn't refuse it, so this does.
+						if (reportedPlayerId === selfId) {
+							throw new Error('You cannot file a report against yourself')
+						}
+						// No room id: a moderator doesn't know a room's numeric id, so where it
+						// happened goes in the details with the rest of the account.
+						const { value: report } = await call<{ value: ReportRow }>(
+							`${where().api}/api/PlayerReporting/v3/create`,
+							{
+								authed: true,
+								form: {
+									PlayerIdReported: String(reportedPlayerId),
+									ReportCategory: category,
+									...(details.trim() === '' ? {} : { Details: details.trim() }),
+								},
+							}
+						)
 						// Straight to the ban page for the new report, which names it — so no
 						// success line is returned here: this form is gone by the time one could
 						// be read, and the fields don't need clearing for the same reason.
@@ -1630,12 +2101,12 @@ function BanDialog({ reportId, navigate }: { reportId: number; navigate: (to: st
 			    form still works — sometimes a re-ban IS the decision — but not by accident. */}
 			{banLifted(report) && (
 				<p className="mod-lifted-note">
-					<LiftedBan report={report} names={names} />. Banning again overrides that — check with
-					them first unless something new has happened.
+					<LiftedBan report={report} names={names} navigate={navigate} />. Banning again overrides
+					that — check with them first unless something new has happened.
 				</p>
 			)}
 
-			<LinkedAccountsPanel playerId={report.reported_player_id} />
+			<LinkedAccountsPanel playerId={report.reported_player_id} navigate={navigate} />
 
 			<form
 				onSubmit={(e) => {

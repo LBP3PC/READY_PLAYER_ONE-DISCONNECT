@@ -834,6 +834,6 @@
 		"EnableServerTracingAfterDisconnect": false
 	},
 	"RoomKeyConfig": {
-		"MaxKeysPerRoom": 10
+		"MaxKeysPerRoom": 50
 	}
 }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { renderSVG } from 'uqr'
 
 import { Accessibility } from '@repo/domain/src/enums'
 import { GAME_VERSION } from '@repo/domain/src/presence-db'
@@ -25,11 +26,14 @@ import {
 	isDeveloper,
 	setHosts,
 	setToken,
+	tokenAccountId,
 	useAction,
 	usernamesFor,
 	where,
 } from './api'
+import { AvatarUploadPanel } from './AvatarUpload'
 import { ChristmasLayer, XmasHome } from './Christmas'
+import { CuratedListsPanel } from './CuratedLists'
 import { DeviceLinkPage } from './DeviceLink'
 import { eventIdFromPath, EventPage, EventsPage } from './Events'
 import {
@@ -43,8 +47,8 @@ import { ModerationPage, PlayerBanStatus } from './Moderation'
 import { PumpleBossFight } from './PumpleBossFight'
 import { RoomsPage } from './Rooms'
 import { StatsPage } from './Stats'
-import { AvatarUploadPage } from './AvatarUpload'
-import { StudioAccessPage } from './StudioAccess'
+import { STUDIO_ACCESS_KINDS, StudioAccessPage, StudioAccessPanel } from './StudioAccess'
+import { VideoUploadForm } from './VideoUpload'
 
 import type { ReactNode } from 'react'
 import type { Hosts, PublicAccount } from './api'
@@ -511,8 +515,27 @@ async function previousUnityAssetId(roomId: number, sub: SubRoom): Promise<strin
  * A refusal is translated through the table shared with the worker (see
  * `auth-messages.ts`): auth's `error` is always a machine code, and the reason in
  * `error_description` is written for an operator, not a player.
+ *
+ * An account with two-factor sign-in on answers the password with a CHALLENGE instead of a
+ * token — resolved here as the kind of code wanted, with no session set. The form then
+ * posts the same username and password again with the code as `second`; auth re-checks the
+ * password every time, and `loginContext` (one per attempt at signing in) ties the retries
+ * to the same pending sign-in. A wrong code throws like any other refusal.
  */
-async function signIn(username: string, password: string): Promise<void> {
+/** The second factor auth asked a sign-in for: an authenticator app, or an emailed code. */
+type SignInChallenge = 'totp' | 'email'
+
+interface SecondFactor {
+	kind: SignInChallenge
+	code: string
+	loginContext: string
+}
+
+async function signIn(
+	username: string,
+	password: string,
+	second?: SecondFactor
+): Promise<SignInChallenge | null> {
 	const res = await fetch(`${where().auth}/connect/token`, {
 		method: 'POST',
 		headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -521,6 +544,12 @@ async function signIn(username: string, password: string): Promise<void> {
 			username,
 			platform: WEB_PLATFORM,
 			password,
+			...(second
+				? {
+						login_context: second.loginContext,
+						[second.kind === 'totp' ? '2fa_code' : 'security_code']: second.code,
+					}
+				: {}),
 		}).toString(),
 	}).catch(() => null)
 	if (res === null) throw new Error(authUnreachable('login'))
@@ -528,11 +557,16 @@ async function signIn(username: string, password: string): Promise<void> {
 	const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
 	if (!res.ok) {
 		const code = typeof data.error === 'string' ? data.error : ''
+		// The account has two-factor sign-in on: the password was right, and auth now wants
+		// the second factor — the form asks for it and posts this again with the code.
+		if (code === 'continue_2fa') return 'totp'
+		if (code === 'security_code required') return 'email'
 		const description = typeof data.error_description === 'string' ? data.error_description : ''
 		throw new Error(authFailure('login', res.status, code, description).message)
 	}
 	if (typeof data.access_token !== 'string') throw new Error(authUnreachable('login'))
 	setToken(data.access_token)
+	return null
 }
 
 /**
@@ -626,6 +660,33 @@ const confirmEmail = (code: string): Promise<PendingEmail & { applied: boolean }
 		form: { code },
 		authed: true,
 	})
+
+/**
+ * Two-factor sign-in settings, on `auth` (`/account/me/2fa*`). The factor guards the
+ * PASSWORD sign-in — the game's and this site's — so turning one on, and off, takes the
+ * password; turning an authenticator off takes a current code from it too. One at a time.
+ */
+interface TwoFactorStatus {
+	method: 'none' | 'totp' | 'email'
+	totpPending: boolean
+	hasEmail: boolean
+	hasPassword: boolean
+}
+const fetchTwoFactor = (): Promise<TwoFactorStatus> =>
+	call<TwoFactorStatus>(`${where().auth}/account/me/2fa`, { authed: true })
+
+/** Start setting up an authenticator: the secret to load into it, and its `otpauth://` URI. */
+const beginTotp = (): Promise<{ secret: string; uri: string }> =>
+	call(`${where().auth}/account/me/2fa/totp`, { method: 'POST', authed: true })
+
+const confirmTotp = (password: string, code: string): Promise<unknown> =>
+	call(`${where().auth}/account/me/2fa/totp/confirm`, { form: { password, code }, authed: true })
+
+const enableEmailTwoFactor = (password: string): Promise<unknown> =>
+	call(`${where().auth}/account/me/2fa/email`, { form: { password }, authed: true })
+
+const disableTwoFactor = (password: string, code: string): Promise<unknown> =>
+	call(`${where().auth}/account/me/2fa/disable`, { form: { password, code }, authed: true })
 
 /** Change the account's password. Lives on `auth`, not `accounts`. */
 const changePassword = (oldPassword: string, newPassword: string): Promise<unknown> =>
@@ -1168,13 +1229,33 @@ function ClaimPage({
 }
 
 /**
- * The room id in `/rooms/<id>`, or null for any other path. Numeric rather than the
- * room's name: a name is renameable (`PUT /rooms/{id}/name`), so a link someone
- * bookmarked would rot the moment they renamed the room.
+ * The room id in `/rooms/<id>` or `/rooms/<id>/edit`, or null for any other path. Numeric
+ * rather than the room's name: a name is renameable (`PUT /rooms/{id}/name`), so a link
+ * someone bookmarked would rot the moment they renamed the room.
  */
 function roomIdFromPath(path: string): number | null {
-	const match = /^\/rooms\/(\d+)$/.exec(path)
+	const match = /^\/rooms\/(\d+)(\/edit)?$/.exec(path)
 	return match ? Number.parseInt(match[1], 10) : null
+}
+
+/**
+ * The room name in the game's share link `/d/room/<name>` (decoded), or null for any other
+ * path. The client links a room by NAME there, so the page resolves it to the id and moves
+ * to `/rooms/<id>` — see RoomNameRedirect.
+ */
+function roomNameFromPath(path: string): string | null {
+	const match = /^\/d\/room\/([^/]+)\/?$/.exec(path)
+	if (!match) return null
+	try {
+		return decodeURIComponent(match[1])
+	} catch {
+		return null
+	}
+}
+
+/** Whether a room path (see roomIdFromPath) asks for the owner's editor rather than the view. */
+function isRoomEditPath(path: string): boolean {
+	return /^\/rooms\/\d+\/edit$/.test(path)
 }
 
 /**
@@ -1188,6 +1269,8 @@ interface PublicPhoto {
 	CreatedAt: string
 	CheerCount: number
 	Accessibility: number
+	/** The room it was taken in; null for a photo taken outside one. */
+	RoomId: number | null
 }
 
 /** A player's public room — the narrow shape `/rooms/createdby/:id` serves. */
@@ -1211,14 +1294,21 @@ const fetchPublicAccount = (username: string): Promise<PublicAccount | null> =>
 	accountByUsername(username)
 
 /**
- * The photos a player has taken. Sent WITH the session token when there is one: `api`
- * reads it and, only when the list is the caller's own, includes the photos they keep
- * private — so a signed-in player sees all of theirs, on `/account` and on their own
- * `/user/<name>`, while everyone else's profile is the public list either way. Nothing
- * here decides who the viewer is; the worker does, from the token.
+ * A player's photo feed: the photos they took PLUS the ones they're tagged in, newest
+ * first — the same feed the game's profile photo tab reads. Sent WITH the session token
+ * when there is one: `api` reads it and, only when the list is the caller's own, includes
+ * the photos they TOOK and keep private — so a signed-in player sees all of theirs on
+ * their own `/user/<name>`, while everyone else's profile is the public list either way.
+ * A photo someone else took and tagged them in is public-only for everyone; its privacy
+ * is the taker's. Nothing here decides who the viewer is; the worker does, from the token.
  */
-const fetchPlayerPhotos = (accountId: number): Promise<PublicPhoto[]> =>
-	call<PublicPhoto[]>(`${where().api}/api/images/v4/player/${accountId}`, { authed: true })
+const fetchPlayerPhotos = (accountId: number, skip: number, take: number): Promise<PublicPhoto[]> =>
+	call<PublicPhoto[]>(
+		`${where().api}/api/images/v3/feed/player/${accountId}?skip=${skip}&take=${take}`,
+		{
+			authed: true,
+		}
+	)
 
 const fetchPublicRooms = (accountId: number): Promise<PublicRoom[]> =>
 	call<PublicRoom[]>(`${where().rooms}/rooms/ownedby/${accountId}`)
@@ -1233,12 +1323,65 @@ async function fetchPublicRoom(roomId: number): Promise<OwnedRoom | null> {
 }
 
 /**
+ * One room by name (case-insensitive), through the same lookup. An unpublished room comes
+ * back only to those `rooms` serves it to, so the token goes along; anyone else gets `{}`.
+ */
+async function fetchRoomByName(name: string): Promise<OwnedRoom | null> {
+	const room = await call<OwnedRoom | Record<string, never>>(
+		`${where().rooms}/rooms?name=${encodeURIComponent(name)}`
+	)
+	return 'RoomId' in room ? (room as OwnedRoom) : null
+}
+
+/**
+ * The game's room share link, `/d/room/<name>`. Resolves the name and REPLACES the URL
+ * with `/rooms/<id>` rather than pushing it, so Back leaves the page instead of landing on
+ * this resolver and being sent forward again. The router picks the change up through the
+ * popstate it listens for. A name nobody has gets RoomPage's own sentence.
+ */
+function RoomNameRedirect({ name, config }: { name: string; config: SiteConfig | undefined }) {
+	const [missing, setMissing] = useState(false)
+	const [error, setError] = useState('')
+	useEffect(() => {
+		if (config === undefined) return
+		let cancelled = false
+		setMissing(false)
+		void fetchRoomByName(name)
+			.then((room) => {
+				if (cancelled) return
+				if (!room) return setMissing(true)
+				window.history.replaceState(null, '', `/rooms/${room.RoomId}`)
+				window.dispatchEvent(new PopStateEvent('popstate'))
+			})
+			.catch((e) => {
+				if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+			})
+		return () => {
+			cancelled = true
+		}
+	}, [name, config])
+	return (
+		<main className="shell wide">
+			{error ? (
+				<p className="error">{error}</p>
+			) : missing ? (
+				<p className="muted">
+					There&apos;s no room here — it&apos;s private, or it doesn&apos;t exist.
+				</p>
+			) : (
+				<p className="muted">Loading…</p>
+			)}
+		</main>
+	)
+}
+
+/**
  * The public photos taken in a room. Asked for with `filter=1` (camera photos), as the
  * game asks: without it the feed also carries the room's own thumbnail. The feed serves
  * the raw `SavedImage` record (`Id`, not `SavedImageId` — see the api worker's note on
  * why the two lists differ), so it's narrowed here to the shape the photo grid draws.
  */
-const fetchRoomPhotos = (roomId: number): Promise<PublicPhoto[]> =>
+const fetchRoomPhotos = (roomId: number, skip: number, take: number): Promise<PublicPhoto[]> =>
 	call<
 		Array<{
 			Id: number
@@ -1246,20 +1389,23 @@ const fetchRoomPhotos = (roomId: number): Promise<PublicPhoto[]> =>
 			CreatedAt: string
 			CheerCount: number
 			Accessibility: number
+			RoomId: number | null
 		}>
-	>(`${where().api}/api/images/v4/room/${roomId}?filter=1`).then((images) =>
-		images.map((i) => ({
-			SavedImageId: i.Id,
-			ImageName: i.ImageName,
-			CreatedAt: i.CreatedAt,
-			CheerCount: i.CheerCount,
-			Accessibility: i.Accessibility,
-		}))
+	>(`${where().api}/api/images/v4/room/${roomId}?filter=1&skip=${skip}&take=${take}`).then(
+		(images) =>
+			images.map((i) => ({
+				SavedImageId: i.Id,
+				ImageName: i.ImageName,
+				CreatedAt: i.CreatedAt,
+				CheerCount: i.CheerCount,
+				Accessibility: i.Accessibility,
+				RoomId: i.RoomId,
+			}))
 	)
 
 /**
- * Delete a room outright — the staff takedown. `rooms` lets the owner or staff (developer or
- * moderator) through and refuses everyone else; it answers a refusal as a 200 carrying
+ * Delete a room outright — the staff takedown. `rooms` lets the owner or a developer
+ * through and refuses everyone else, moderators included; it answers a refusal as a 200 carrying
  * `Success: false` (the game's envelope), so the check is on the body, not the status.
  */
 async function deleteRoom(roomId: number): Promise<void> {
@@ -1305,8 +1451,13 @@ async function setRoomAccessibility(roomId: number, accessibility: number): Prom
 
 /** The `/user/<username>` path (or the old `/u/<username>`), or null for any other path. */
 function usernameFromPath(path: string): string | null {
-	const match = /^\/(?:user|u)\/([^/]+)$/.exec(path)
+	const match = /^\/(?:user|u)\/([^/]+)(?:\/edit)?$/.exec(path)
 	return match ? decodeURIComponent(match[1]) : null
+}
+
+/** Whether a profile path (see usernameFromPath) asks for the staff edit page rather than the profile. */
+function isUserEditPath(path: string): boolean {
+	return /^\/(?:user|u)\/[^/]+\/edit$/.test(path)
 }
 
 // The nav's search. `/user/:name` and `/rooms/:id` stay reachable by URL either way; this
@@ -1508,58 +1659,337 @@ function SiteSearch({ navigate }: { navigate: Navigate }) {
  * The thumbnail is the img worker's cached 256px variant; the popup asks for the same key
  * with NO transform, which is the original upload. The popup is a native `<dialog>` opened
  * with `showModal()`, so Escape, the backdrop, and keeping focus inside it are the
- * browser's work rather than ours — all that's added is closing on a click anywhere, since
- * there is nothing in it to interact with but the photo.
+ * browser's work rather than ours. Under the photo is the same caption its own page has.
  *
  * Safe to call `where()` in render: a caller only has photos to pass once a fetch that
  * went through it has resolved (see MyRooms).
  */
-function PhotoGrid({ photos }: { photos: PublicPhoto[] }) {
-	const [open, setOpen] = useState<PublicPhoto | null>(null)
+/**
+ * Whether a click on a link should stay on this page: the main button with no modifier.
+ * Anything else — middle-click, ctrl/cmd/shift-click — is the browser's own "open in a new
+ * tab/window", and is left to go where the href says.
+ */
+const isPlainClick = (e: React.MouseEvent): boolean =>
+	e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey
+
+/**
+ * One photo over the page: the picture with the same caption its own page has (see
+ * PhotoView). Mounted only while open, so the full-size image isn't fetched until asked
+ * for. `src` is drawn at once while the record loads. `onClose` covers Escape, which closes
+ * the dialog without going through us; a click on the backdrop or the picture closes it
+ * too, but not one on the caption, which has links and the owner's privacy toggle in it.
+ */
+function PhotoLightbox({
+	imageId,
+	src,
+	navigate,
+	onAccessibilityChange,
+	onCheer,
+	onClose,
+}: {
+	imageId: number
+	src: string
+	navigate?: Navigate
+	onAccessibilityChange?: (accessibility: number) => void
+	onCheer?: (cheered: boolean) => void
+	onClose: () => void
+}) {
 	const dialogRef = useRef<HTMLDialogElement>(null)
+	useEffect(() => {
+		dialogRef.current?.showModal()
+	}, [])
+	return (
+		<dialog
+			ref={dialogRef}
+			className="photo-modal"
+			onClose={onClose}
+			onClick={(e) => {
+				const target = e.target as HTMLElement
+				if (target === dialogRef.current || target.tagName === 'IMG') onClose()
+			}}
+		>
+			<PhotoView
+				imageId={imageId}
+				src={src}
+				navigate={navigate}
+				onAccessibilityChange={onAccessibilityChange}
+				onCheer={onCheer}
+			/>
+		</dialog>
+	)
+}
+
+/**
+ * Which of these photos the signed-in player has cheered — `api`'s `cheered/bulk`, the lookup
+ * the game fills its own photo grid's cheer buttons from. Posted as a form, as the game
+ * posts it; one comma-separated `id` carries the page, which the route splits.
+ */
+async function fetchCheered(ids: number[]): Promise<Map<number, boolean>> {
+	const entries = await call<Array<{ SavedImageId: number; IsCheered: boolean }>>(
+		`${where().api}/api/images/v5/cheered/bulk`,
+		{ method: 'POST', authed: true, form: { id: ids.join(',') } }
+	)
+	return new Map(entries.map((e) => [e.SavedImageId, e.IsCheered]))
+}
+
+/** Cheer or un-cheer a photo through the game's own `POST /api/images/v1/cheer`. */
+async function cheerPhoto(imageId: number, cheer: boolean): Promise<void> {
+	await call(`${where().api}/api/images/v1/cheer`, {
+		authed: true,
+		json: { SavedImageId: imageId, Cheer: cheer },
+	})
+}
+
+/**
+ * The cheer state of a grid's photos for the signed-in player, and the toggle. Looks up
+ * only the photos it hasn't asked about yet, so a feed loading another page asks about
+ * that page alone. Signed out it asks nothing and the toggle is never offered.
+ *
+ * The count is kept here as a DELTA on the photo's `CheerCount` rather than refetched: the
+ * cheer route answers a bare ack, and the feed's record is the count as of loading.
+ */
+function usePhotoCheers(photos: PublicPhoto[], enabled: boolean) {
+	const [cheered, setCheered] = useState<Map<number, boolean>>(new Map())
+	const [delta, setDelta] = useState<Map<number, number>>(new Map())
+	const [pending, setPending] = useState<Set<number>>(new Set())
+	const asked = useRef(new Set<number>())
 
 	useEffect(() => {
-		if (open) dialogRef.current?.showModal()
-	}, [open])
+		if (!enabled || !hasToken()) return
+		const ids = photos.map((p) => p.SavedImageId).filter((id) => !asked.current.has(id))
+		if (ids.length === 0) return
+		for (const id of ids) asked.current.add(id)
+		void fetchCheered(ids)
+			.then((found) => setCheered((current) => new Map([...current, ...found])))
+			// Unknown reads as not cheered; let a later render ask again.
+			.catch(() => {
+				for (const id of ids) asked.current.delete(id)
+			})
+	}, [photos, enabled])
+
+	const toggle = useCallback(
+		async (imageId: number) => {
+			if (pending.has(imageId)) return
+			const next = !(cheered.get(imageId) ?? false)
+			const step = next ? 1 : -1
+			const bump = (by: number) =>
+				setDelta((current) => new Map(current).set(imageId, (current.get(imageId) ?? 0) + by))
+			// Optimistic: the button moves at once, and moves back if the api refuses.
+			setPending((current) => new Set(current).add(imageId))
+			setCheered((current) => new Map(current).set(imageId, next))
+			bump(step)
+			try {
+				await cheerPhoto(imageId, next)
+			} catch {
+				setCheered((current) => new Map(current).set(imageId, !next))
+				bump(-step)
+			} finally {
+				setPending((current) => {
+					const rest = new Set(current)
+					rest.delete(imageId)
+					return rest
+				})
+			}
+		},
+		[cheered, pending]
+	)
+
+	/**
+	 * Take on a cheer made somewhere else — the popup's own pill — so the tile behind it
+	 * agrees once it closes. Moves the count only when the state actually changed.
+	 */
+	const adopt = useCallback(
+		(imageId: number, next: boolean) => {
+			if ((cheered.get(imageId) ?? false) === next) return
+			setCheered((current) => new Map(current).set(imageId, next))
+			setDelta((current) =>
+				new Map(current).set(imageId, (current.get(imageId) ?? 0) + (next ? 1 : -1))
+			)
+		},
+		[cheered]
+	)
+
+	return {
+		isCheered: (id: number) => cheered.get(id) ?? false,
+		count: (p: PublicPhoto) => Math.max(0, p.CheerCount + (delta.get(p.SavedImageId) ?? 0)),
+		isPending: (id: number) => pending.has(id),
+		toggle,
+		adopt,
+	}
+}
+
+/**
+ * A photo's cheer count: a button that cheers or un-cheers it for a signed-in viewer, a
+ * plain count for anyone else. Drawn on a grid tile and under the photo on its own page.
+ */
+function CheerPill({
+	photo,
+	cheers,
+	className = '',
+	onToggle,
+}: {
+	photo: PublicPhoto
+	cheers: ReturnType<typeof usePhotoCheers>
+	className?: string
+	/** Called with the new state once the viewer clicks (optimistically). */
+	onToggle?: (cheered: boolean) => void
+}) {
+	const id = photo.SavedImageId
+	const count = cheers.count(photo).toLocaleString()
+	if (!hasToken()) {
+		return (
+			<span
+				className={`photo-cheer ${className}`}
+				title="Sign in to cheer"
+				aria-label={`${count} cheers`}
+			>
+				<span aria-hidden="true">👍</span> {count}
+			</span>
+		)
+	}
+	const cheered = cheers.isCheered(id)
+	return (
+		<button
+			type="button"
+			className={`photo-cheer ${className}${cheered ? ' cheered' : ''}`}
+			aria-pressed={cheered}
+			aria-label={cheered ? 'Remove cheer' : 'Cheer photo'}
+			disabled={cheers.isPending(id)}
+			onClick={() => {
+				onToggle?.(!cheered)
+				void cheers.toggle(id)
+			}}
+		>
+			<span aria-hidden="true">👍</span> {count}
+		</button>
+	)
+}
+
+/**
+ * The names of the PUBLIC rooms these photos were taken in, for the captions under a
+ * player's photos — the image records carry only the `RoomId`. One `rooms/bulk` lookup
+ * per batch of rooms not yet asked about, so a feed loading another page asks only about
+ * rooms new to it. A private or unpublished room is left out by the lookup
+ * (`excludePrivateRooms`) and so gets no caption: its page would turn the visitor away.
+ */
+function usePhotoRoomNames(photos: PublicPhoto[], enabled: boolean): Map<number, string> {
+	const [names, setNames] = useState<Map<number, string>>(new Map())
+	const asked = useRef(new Set<number>())
+
+	useEffect(() => {
+		if (!enabled) return
+		const ids = [
+			...new Set(photos.map((p) => p.RoomId).filter((id): id is number => id != null && id > 0)),
+		].filter((id) => !asked.current.has(id))
+		if (ids.length === 0) return
+		for (const id of ids) asked.current.add(id)
+		void call<Array<{ RoomId: number; Name: string }>>(
+			`${where().rooms}/rooms/bulk?id=${ids.join(',')}&excludePrivateRooms=True`
+		)
+			.then((rooms) =>
+				setNames(
+					(current) => new Map([...current, ...rooms.map((r) => [r.RoomId, r.Name] as const)])
+				)
+			)
+			// No caption rather than an error under every photo; a later page may ask again.
+			.catch(() => {
+				for (const id of ids) asked.current.delete(id)
+			})
+	}, [photos, enabled])
+
+	return names
+}
+
+/**
+ * `cheerable` puts a cheer count on each photo, and for a signed-in viewer makes it a
+ * button that cheers or un-cheers the photo exactly as the game does.
+ *
+ * `navigate`, when given, captions each photo with a link to the room it was taken in —
+ * for a player's photos, which come from all over. A room's own feed leaves it out: every
+ * caption would name the page you're on.
+ */
+function PhotoGrid({
+	photos,
+	cheerable = false,
+	navigate,
+}: {
+	photos: PublicPhoto[]
+	cheerable?: boolean
+	navigate?: Navigate
+}) {
+	const [open, setOpen] = useState<PublicPhoto | null>(null)
+	// Privacy the owner changed from the popup, by image id — so the tile's Private badge
+	// follows without refetching the feed.
+	const [privacy, setPrivacy] = useState<Map<number, number>>(new Map())
+	const accessibility = (p: PublicPhoto) => privacy.get(p.SavedImageId) ?? p.Accessibility
+	const cheers = usePhotoCheers(photos, cheerable)
+	const roomNames = usePhotoRoomNames(photos, navigate !== undefined)
 
 	return (
 		<>
 			<div className="photo-grid">
+				{/* A real link to the photo's own page (`/image/<id>`, where it can be reported or
+				    deleted), so middle-click and "open in new tab" land there. A plain click is
+				    kept on this page and opens the lightbox instead; a click with a modifier (or
+				    not the main button) is the browser's, and goes where the href says. */}
 				{photos.map((p) => (
-					<button
-						key={p.SavedImageId}
-						className="photo-button"
-						onClick={() => setOpen(p)}
-						aria-label={
-							p.Accessibility === Accessibility.Public ? 'View photo' : 'View private photo'
-						}
-					>
-						<img
-							className="photo-thumb"
-							src={`${where().img}/${p.ImageName}?width=256`}
-							alt=""
-							loading="lazy"
-						/>
-						{/* Only the owner's own list ever carries a private photo (see
-						    fetchPlayerPhotos), so this is the mark that tells them which of theirs
-						    nobody else can see. */}
-						{p.Accessibility !== Accessibility.Public && (
-							<span className="badge photo-private">Private</span>
+					<div key={p.SavedImageId} className="photo-tile">
+						{/* The photo and its cheer pill, positioned together so the pill sits on the
+						    picture even with a caption below it. */}
+						<div className="photo-frame">
+							<a
+								className="photo-button"
+								href={`/image/${p.SavedImageId}`}
+								onClick={(e) => {
+									if (!isPlainClick(e)) return
+									e.preventDefault()
+									setOpen(p)
+								}}
+								aria-label={
+									accessibility(p) === Accessibility.Public ? 'View photo' : 'View private photo'
+								}
+							>
+								<img
+									className="photo-thumb"
+									src={`${where().img}/${p.ImageName}?width=256`}
+									alt=""
+									loading="lazy"
+								/>
+								{/* Only the owner's own list ever carries a private photo (see
+						    fetchPlayerPhotos), so this is the mark on their own profile that tells
+						    them which of theirs nobody else can see. */}
+								{accessibility(p) !== Accessibility.Public && (
+									<span className="badge photo-private">Private</span>
+								)}
+							</a>
+							{/* A sibling of the link, not inside it: a button can't nest in an <a>. */}
+							{cheerable && <CheerPill photo={p} cheers={cheers} />}
+						</div>
+						{/* Always rendered when captions are on, so a photo with no public room keeps
+						    its row the same height as the captioned ones beside it. */}
+						{navigate && (
+							<p className="photo-caption">
+								{p.RoomId != null && roomNames.has(p.RoomId) && (
+									<Link to={`/rooms/${p.RoomId}`} navigate={navigate}>
+										^{roomNames.get(p.RoomId)}
+									</Link>
+								)}
+							</p>
 						)}
-					</button>
+					</div>
 				))}
 			</div>
-			{/* Mounted only while open, so the full-size image isn't fetched until asked for.
-			    `onClose` covers Escape, which closes the dialog without going through us. */}
 			{open && (
-				<dialog
-					ref={dialogRef}
-					className="photo-modal"
+				<PhotoLightbox
+					imageId={open.SavedImageId}
+					src={`${where().img}/${open.ImageName}`}
+					navigate={navigate}
+					onAccessibilityChange={(a) =>
+						setPrivacy((current) => new Map(current).set(open.SavedImageId, a))
+					}
+					onCheer={cheerable ? (next) => cheers.adopt(open.SavedImageId, next) : undefined}
 					onClose={() => setOpen(null)}
-					onClick={() => setOpen(null)}
-				>
-					<img src={`${where().img}/${open.ImageName}`} alt="" />
-				</dialog>
+				/>
 			)}
 		</>
 	)
@@ -1571,34 +2001,74 @@ function imageIdFromPath(path: string): number | null {
 	return match ? Number(match[1]) : null
 }
 
-/** What the image page shows of a photo. */
+/** What the image page shows of a photo — the raw `SavedImage`, the keys it reads. */
 interface PageImage {
 	ImageName: string
 	Accessibility: number
+	/** Who took it. */
 	PlayerId: number
+	/** Who was in it, as the taker tagged them — may include the taker. */
+	TaggedPlayerIds: number[]
+	/** The room it was taken in; null for a photo taken outside one. */
+	RoomId: number | null
+	CreatedAt: string
+	/** The taker's caption; null (or empty) when they wrote none. */
+	Description: string | null
+	/** Moderation has fixed its privacy — the owner can't change it. */
+	AccessibilityLocked: boolean
+	CheerCount: number
+}
+
+/** The room a photo was taken in, as far as this page names it. */
+interface PhotoRoom {
+	RoomId: number
+	Name: string
 }
 
 /**
- * One photo on its own page (`/image/<id>`) — the image, and for staff a Delete card.
- *
- * Read through `api`'s `GET /api/images/v6/:id`. For everyone but staff that's WITHOUT the
- * session token, deliberately: the route serves a private image to the player who took it,
- * and this page is a public link, so it must show only what anyone could see. Signed out or
- * not, a private image is the same 404 as an unknown id.
- *
- * Staff send the token, which the route answers with a private photo too: the moderation
- * panel links a reported photo here so it can be deleted, and a reported photo may be one
- * its owner has since made private.
+ * The room a photo was taken in, through `rooms/bulk`. For a visitor only a PUBLIC room:
+ * the lookup answers by id whatever a room's accessibility, so without the filter a photo
+ * would name a private room its owner never published. Staff see the room either way —
+ * a reported photo's room is part of the report. A failed lookup is no room rather than an
+ * error: the photo is the page, the room a caption on it.
+ */
+async function fetchPhotoRoom(roomId: number, staff: boolean): Promise<PhotoRoom | null> {
+	const filter = staff ? '' : '&excludePrivateRooms=True'
+	const rooms = await call<PhotoRoom[]>(`${where().rooms}/rooms/bulk?id=${roomId}${filter}`).catch(
+		() => []
+	)
+	return rooms.find((r) => r.RoomId === roomId) ?? null
+}
+
+/**
+ * One photo by id, for its own page and the popup, through `api`'s `GET /api/images/v6/:id`.
+ * Sent with the session token when there is one: the route serves a private image to the
+ * player who took it (and to staff), and both may see it here — the owner to make it public
+ * again, staff because the moderation panel links a reported photo here so it can be
+ * deleted, and it may since have been made private. Anyone else gets a private image as the
+ * same 404 as an unknown id.
  */
 async function fetchPageImage(imageId: number, staff: boolean): Promise<PageImage | null> {
-	const token = staff ? authHeader() : {}
-	const res = await fetch(`${where().api}/api/images/v6/${imageId}`, { headers: token })
+	const res = await fetch(`${where().api}/api/images/v6/${imageId}`, { headers: authHeader() })
 	if (res.status === 404) return null
 	if (!res.ok) throw new Error(`Couldn’t load the image (${res.status}).`)
 	const image = (await res.json()) as PageImage
-	// The route already refuses a private image to an anonymous caller; checked again so
-	// this page can't show one to a non-staff visitor if that ever changes.
-	return staff || image.Accessibility === Accessibility.Public ? image : null
+	// The route already refuses a private image to anyone else; checked again so this page
+	// can't show one to a visitor if that ever changes.
+	const mine = image.PlayerId === tokenAccountId()
+	return staff || mine || image.Accessibility === Accessibility.Public ? image : null
+}
+
+/**
+ * Make one of the caller's photos public or private through the game's own
+ * `POST /api/images/v2/modifyaccessibility` — owner-only, and refused when moderation has
+ * locked the photo's privacy.
+ */
+async function setImageAccessibility(imageName: string, accessibility: number): Promise<void> {
+	await call(`${where().api}/api/images/v2/modifyaccessibility`, {
+		json: { ImageName: imageName, Accessibility: accessibility },
+		authed: true,
+	})
 }
 
 /**
@@ -1612,57 +2082,275 @@ async function deleteImage(imageName: string): Promise<void> {
 	})
 }
 
-function ImagePage({ imageId, config }: { imageId: number; config: SiteConfig | undefined }) {
+/** A padlock, shut or open — the owner's privacy toggle, as the game draws it. */
+function LockIcon({ locked }: { locked: boolean }) {
+	return (
+		<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+			<rect x="5" y="11" width="14" height="10" rx="2" fill="currentColor" />
+			<path
+				d={locked ? 'M8 11V7a4 4 0 0 1 8 0v4' : 'M8 11V7a4 4 0 0 1 7.5-1.9'}
+				fill="none"
+				stroke="currentColor"
+				strokeWidth="2"
+				strokeLinecap="round"
+			/>
+		</svg>
+	)
+}
+
+/**
+ * A photo with its caption — the caption the taker wrote, who took it and where, when, and
+ * who's in it; and for the player who took it a padlock that makes it private or public, as
+ * the game's own photo view has. Shared by the photo's page and the grid's popup, so the two
+ * read the same.
+ *
+ * `src`, when given, is drawn while the record loads (the popup already knows the picture).
+ * Links go through `navigate` when there is one; a room's feed has none, so its popup's
+ * links are plain page loads. `footer` adds below the caption (the page's staff tools).
+ */
+function PhotoView({
+	imageId,
+	src,
+	navigate,
+	onAccessibilityChange,
+	onCheer,
+	footer,
+}: {
+	imageId: number
+	src?: string
+	navigate?: Navigate
+	onAccessibilityChange?: (accessibility: number) => void
+	/** A cheer made here, for the grid behind a popup to follow. */
+	onCheer?: (cheered: boolean) => void
+	footer?: (image: PageImage) => ReactNode
+}) {
 	// undefined = not fetched yet; null = no image this visitor may see.
 	const [image, setImage] = useState<PageImage | null | undefined>(undefined)
+	// Who took it and who's in it, by account id; empty until the lookup lands (or if it
+	// fails — names are a caption, and the photo shows without them).
+	const [players, setPlayers] = useState<Map<number, PublicAccount>>(new Map())
+	const [room, setRoom] = useState<PhotoRoom | null>(null)
 	const [error, setError] = useState('')
+	const [saving, setSaving] = useState(false)
+	const [privacyError, setPrivacyError] = useState('')
+	const staff = isAdmin()
+	// The photo as the cheer hook takes it — one tile's worth, so the pill here behaves
+	// exactly as the grid's does.
+	const cheerTarget = useMemo<PublicPhoto[]>(
+		() =>
+			image
+				? [
+						{
+							SavedImageId: imageId,
+							ImageName: image.ImageName,
+							CreatedAt: image.CreatedAt,
+							CheerCount: image.CheerCount,
+							Accessibility: image.Accessibility,
+							RoomId: image.RoomId,
+						},
+					]
+				: [],
+		[image, imageId]
+	)
+	const cheers = usePhotoCheers(cheerTarget, true)
+
+	useEffect(() => {
+		let live = true
+		setImage(undefined)
+		setPlayers(new Map())
+		setRoom(null)
+		setError('')
+		setPrivacyError('')
+		void fetchPageImage(imageId, staff)
+			.then((found) => {
+				if (!live) return
+				setImage(found)
+				if (!found) return
+				void usernamesFor([found.PlayerId, ...found.TaggedPlayerIds]).then((names) => {
+					if (live) setPlayers(names)
+				})
+				if (found.RoomId != null && found.RoomId > 0) {
+					void fetchPhotoRoom(found.RoomId, staff).then((r) => {
+						if (live) setRoom(r)
+					})
+				}
+			})
+			.catch((e) => {
+				if (live) setError(e instanceof Error ? e.message : String(e))
+			})
+		return () => {
+			live = false
+		}
+	}, [imageId, staff])
+
+	const to = (path: string, children: ReactNode) =>
+		navigate ? (
+			<Link to={path} navigate={navigate}>
+				{children}
+			</Link>
+		) : (
+			<a href={path}>{children}</a>
+		)
+
+	/** A player's name as a link to their profile; the bare id while the lookup is out. */
+	const player = (id: number): ReactNode => {
+		const found = players.get(id)
+		if (!found) return <span className="muted">Player #{id}</span>
+		return to(`/user/${encodeURIComponent(found.username)}`, `@${found.username}`)
+	}
+
+	if (error) return <p className="error">{error}</p>
+	if (image === null) {
+		return (
+			<p className="muted">
+				There&apos;s no image here — it&apos;s private, or it doesn&apos;t exist.
+			</p>
+		)
+	}
+	if (image === undefined) {
+		return src ? (
+			<figure className="photo-view">
+				<img src={src} alt="" />
+			</figure>
+		) : (
+			<p className="muted">Loading…</p>
+		)
+	}
+
+	// Tagged once each, in the order the taker tagged them.
+	const tagged = [...new Set(image.TaggedPlayerIds)]
+	const taken = new Date(image.CreatedAt)
+	const isPrivate = image.Accessibility !== Accessibility.Public
+	// Cosmetic: `api` checks the token is the taker's on the change.
+	const mine = image.PlayerId === tokenAccountId()
+
+	const togglePrivacy = async () => {
+		const next = isPrivate ? Accessibility.Public : Accessibility.Private
+		const before = image
+		// Optimistic, as the cheer is: the padlock moves at once and back if refused.
+		setSaving(true)
+		setPrivacyError('')
+		setImage({ ...image, Accessibility: next })
+		try {
+			await setImageAccessibility(image.ImageName, next)
+			onAccessibilityChange?.(next)
+		} catch (e) {
+			setImage(before)
+			setPrivacyError(e instanceof Error ? e.message : String(e))
+		} finally {
+			setSaving(false)
+		}
+	}
+
+	return (
+		<>
+			<figure className="photo-view">
+				<img src={src ?? `${where().img}/${image.ImageName}`} alt={image.Description ?? ''} />
+				<figcaption className="image-meta">
+					{image.Description && <p className="image-desc">{image.Description}</p>}
+					<div className="image-meta-row">
+						<p>
+							Taken by {player(image.PlayerId)}
+							{room && <> in {to(`/rooms/${room.RoomId}`, `^${room.Name}`)}</>}
+							{!Number.isNaN(taken.getTime()) && (
+								<span className="muted"> · {taken.toLocaleDateString()}</span>
+							)}
+						</p>
+						<div className="image-actions">
+							{cheerTarget[0] && (
+								<CheerPill
+									photo={cheerTarget[0]}
+									cheers={cheers}
+									className="inline"
+									onToggle={onCheer}
+								/>
+							)}
+							{mine && (
+								<button
+									type="button"
+									className={`photo-lock${isPrivate ? ' locked' : ''}`}
+									aria-pressed={isPrivate}
+									aria-label={isPrivate ? 'Private — make public' : 'Public — make private'}
+									title={
+										image.AccessibilityLocked
+											? 'A moderator has locked this photo’s privacy'
+											: isPrivate
+												? 'Private — only you can see it. Click to make it public.'
+												: 'Public — click to make it private.'
+									}
+									disabled={saving || image.AccessibilityLocked}
+									onClick={() => void togglePrivacy()}
+								>
+									<LockIcon locked={isPrivate} />
+								</button>
+							)}
+						</div>
+					</div>
+					{tagged.length > 0 && (
+						<p>
+							Tagged:{' '}
+							{tagged.map((id, i) => (
+								<span key={id}>
+									{i > 0 && ', '}
+									{player(id)}
+								</span>
+							))}
+						</p>
+					)}
+					{privacyError && <p className="error">{privacyError}</p>}
+				</figcaption>
+			</figure>
+			{footer?.(image)}
+		</>
+	)
+}
+
+/** One photo on its own page (`/image/<id>`) — the photo and caption, and for staff a Delete card. */
+function ImagePage({
+	imageId,
+	config,
+	navigate,
+}: {
+	imageId: number
+	config: SiteConfig | undefined
+	navigate: Navigate
+}) {
 	const [deleted, setDeleted] = useState(false)
 	const staff = isAdmin()
 
-	useEffect(() => {
-		// Waits for the config for the hostnames, as PlayerPage does.
-		if (config === undefined) return
-		setImage(undefined)
-		setError('')
-		setDeleted(false)
-		void fetchPageImage(imageId, staff)
-			.then(setImage)
-			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
-	}, [imageId, config, staff])
+	useEffect(() => setDeleted(false), [imageId])
 
 	return (
 		<main className="shell wide image-page">
 			{deleted ? (
 				<p className="ok">The photo was deleted.</p>
-			) : error ? (
-				<p className="error">{error}</p>
-			) : image === undefined ? (
+			) : config === undefined ? (
+				// Waits for the config for the hostnames, as PlayerPage does.
 				<p className="muted">Loading…</p>
-			) : image === null ? (
-				<p className="muted">
-					There&apos;s no image here — it&apos;s private, or it doesn&apos;t exist.
-				</p>
 			) : (
-				<>
-					<img src={`${where().img}/${image.ImageName}`} alt="" />
-					{/* Staff only, and cosmetic: `api` checks the token's role on the delete. */}
-					{staff && (
-						<>
-							{image.Accessibility !== Accessibility.Public && (
-								<p className="muted">
-									This photo is private — only its owner and staff can see it.
-								</p>
-							)}
-							<StaffDelete
-								noun="photo"
-								name=""
-								consequence="This deletes the photo for everyone, including the player who took it, and can't be undone."
-								onDelete={() => deleteImage(image.ImageName)}
-								onDeleted={() => setDeleted(true)}
-							/>
-						</>
-					)}
-				</>
+				<PhotoView
+					imageId={imageId}
+					navigate={navigate}
+					footer={(image) =>
+						// Staff only, and cosmetic: `api` checks the token's role on the delete.
+						staff && (
+							<>
+								{image.Accessibility !== Accessibility.Public && (
+									<p className="muted">
+										This photo is private — only its owner and staff can see it.
+									</p>
+								)}
+								<StaffDelete
+									noun="photo"
+									name=""
+									consequence="This deletes the photo for everyone, including the player who took it, and can't be undone."
+									onDelete={() => deleteImage(image.ImageName)}
+									onDeleted={() => setDeleted(true)}
+								/>
+							</>
+						)
+					}
+				/>
 			)}
 		</main>
 	)
@@ -1673,19 +2361,34 @@ function ImagePage({ imageId, config }: { imageId: number; config: SiteConfig | 
  * info, their public rooms, and their public photos. Read-only: this is the
  * "rec.net-style profile" other players browse to, not the owner's own dashboard
  * (that stays on `/account`).
+ *
+ * Staff get a second page, `/user/<username>/edit`: the same hero (so the panel is never
+ * about the wrong account) and the staff actions, which used to sit under the photos at
+ * the foot of the profile. The two are switched with the View | Edit tabs a room has; for
+ * anyone who isn't staff `/edit` is just the profile.
+ *
+ * On the viewer's OWN profile the same tabs appear with Edit leading to `/account`, the
+ * dashboard — the one place their profile is changed — and the dashboard shows the pair
+ * the other way round. A staff member on their own profile gets that too; the staff page
+ * for their own account is still reachable at its URL.
  */
 function PlayerPage({
 	username,
+	edit,
+	viewer,
 	config,
 	navigate,
 }: {
 	username: string
+	/** The `/edit` path: the staff page rather than the profile. */
+	edit: boolean
+	/** The signed-in account, to tell the viewer's own profile from anyone else's. */
+	viewer: SelfAccount | null | undefined
 	config: SiteConfig | undefined
 	navigate: Navigate
 }) {
 	const [account, setAccount] = useState<PublicAccount | null | undefined>(undefined)
 	const [rooms, setRooms] = useState<PublicRoom[] | null>(null)
-	const [photos, setPhotos] = useState<PublicPhoto[] | null>(null)
 	const [error, setError] = useState('')
 
 	useEffect(() => {
@@ -1696,7 +2399,6 @@ function PlayerPage({
 		if (config === undefined) return
 		setAccount(undefined)
 		setRooms(null)
-		setPhotos(null)
 		void fetchPublicAccount(username)
 			.then((a) => {
 				setAccount(a)
@@ -1704,9 +2406,6 @@ function PlayerPage({
 					void fetchPublicRooms(a.accountId)
 						.then(setRooms)
 						.catch(() => setRooms([]))
-					void fetchPlayerPhotos(a.accountId)
-						.then(setPhotos)
-						.catch(() => setPhotos([]))
 				}
 			})
 			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
@@ -1735,9 +2434,25 @@ function PlayerPage({
 	}
 
 	const created = new Date(account.createdAt)
+	const staff = isAdmin()
+	const editing = staff && edit
+	const own = viewer != null && viewer.accountId === account.accountId
+	const profilePath = `/user/${encodeURIComponent(account.username)}`
 
 	return (
 		<main className="shell wide">
+			{own && !editing ? (
+				<ViewEditTabs viewTo={profilePath} editTo="/account" edit={false} navigate={navigate} />
+			) : (
+				staff && (
+					<ViewEditTabs
+						viewTo={profilePath}
+						editTo={`${profilePath}/edit`}
+						edit={editing}
+						navigate={navigate}
+					/>
+				)
+			)}
 			<section className="card player-hero">
 				{account.bannerImage && (
 					<img
@@ -1762,48 +2477,58 @@ function PlayerPage({
 				</div>
 			</section>
 
-			<section className="card">
-				<h2>Rooms</h2>
-				{rooms === null ? (
-					<p className="muted">Loading…</p>
-				) : rooms.length === 0 ? (
-					<p className="muted">No public rooms.</p>
-				) : (
-					<ul className="rooms">
-						{rooms.map((room) => (
-							<li className="room" key={room.RoomId}>
-								<Link to={`/rooms/${room.RoomId}`} navigate={navigate} className="room-link">
-									<img
-										className="room-thumb"
-										src={`${where().img}/${room.ImageName}?width=256`}
-										alt=""
-										loading="lazy"
-									/>
-									<div className="room-body">
-										<span className="room-name">^{room.Name}</span>
-										<p className="room-stats">{room.Stats.VisitCount.toLocaleString()} visits</p>
-									</div>
-								</Link>
-							</li>
-						))}
-					</ul>
-				)}
-			</section>
+			{editing ? (
+				// Every endpoint behind the staff actions is gated by `requireStaff`; `staff` here
+				// only decides what to show.
+				<StaffPlayerActions account={account} navigate={navigate} />
+			) : (
+				<>
+					<section className="card">
+						<h2>Rooms</h2>
+						{rooms === null ? (
+							<p className="muted">Loading…</p>
+						) : rooms.length === 0 ? (
+							<p className="muted">No public rooms.</p>
+						) : (
+							<ul className="rooms rooms-grid">
+								{rooms.map((room) => (
+									<li className="room" key={room.RoomId}>
+										<Link to={`/rooms/${room.RoomId}`} navigate={navigate} className="room-link">
+											<img
+												className="room-thumb"
+												src={`${where().img}/${room.ImageName}?width=256`}
+												alt=""
+												loading="lazy"
+											/>
+											<div className="room-body">
+												<span className="room-name">^{room.Name}</span>
+												<p className="room-stats">
+													{room.Stats.VisitCount.toLocaleString()} visits
+												</p>
+												<p className="room-stats">
+													{room.Stats.CheerCount.toLocaleString()} cheers ·{' '}
+													{room.Stats.FavoriteCount.toLocaleString()} favorites
+												</p>
+											</div>
+										</Link>
+									</li>
+								))}
+							</ul>
+						)}
+					</section>
 
-			<section className="card">
-				<h2>Photos</h2>
-				{photos === null ? (
-					<p className="muted">Loading…</p>
-				) : photos.length === 0 ? (
-					<p className="muted">No public photos.</p>
-				) : (
-					<PhotoGrid photos={photos} />
-				)}
-			</section>
-
-			{/* Staff only, and cosmetic: hidden for everyone else, but every endpoint behind it
-			    is gated by `requireStaff`. */}
-			{isAdmin() && <StaffPlayerActions account={account} navigate={navigate} />}
+					<section className="card">
+						<h2>Photos</h2>
+						<PhotoFeed
+							feedKey={`player:${account.accountId}`}
+							loadPage={(skip, take) => fetchPlayerPhotos(account.accountId, skip, take)}
+							empty="No public photos."
+							cheerable
+							navigate={navigate}
+						/>
+					</section>
+				</>
+			)}
 		</main>
 	)
 }
@@ -1896,7 +2621,8 @@ function StaffPlayerActions({ account, navigate }: { account: PublicAccount; nav
 							<span className="hint">
 								Arrives as a gift box, and is added to their balance right away. A negative amount
 								takes tokens back instead — it still sends a box, and it can&apos;t take more than
-								they have. Zero sends an empty box and moves nothing.
+								they have. Zero sends an empty box and moves nothing. Up to{' '}
+								{MAX_TOKEN_GIFT.toLocaleString()} either way.
 							</span>
 						</label>
 						{gift.error && <p className="error">{gift.error}</p>}
@@ -2672,6 +3398,7 @@ export function App() {
 	const [config, setConfig] = useState<SiteConfig | undefined>(undefined)
 	const { path, search, navigate } = useRouter()
 	const roomId = roomIdFromPath(path)
+	const roomName = roomNameFromPath(path)
 	const lookupUsername = usernameFromPath(path)
 	const customAvatarItemId = customAvatarItemIdFromPath(path)
 	const imageId = imageIdFromPath(path)
@@ -2756,6 +3483,12 @@ export function App() {
 				<DeviceLinkPage account={account} search={search} navigate={navigate} />
 			) : path === '/account' ? (
 				<AccountPage account={account} config={config} navigate={navigate} onChange={setAccount} />
+			) : path === '/admin' || path === '/admin/' ? (
+				// The server-wide staff controls, out of the account dashboard so a staff
+				// member's own settings aren't buried under them. Same gating as /moderation:
+				// a plain client-side route, the page checks the token's role and so does every
+				// endpoint behind it.
+				<AdminPage account={account} navigate={navigate} />
 			) : path === '/claim' ? (
 				// Its own page rather than a dashboard tab: this path is Discord's registered
 				// redirect URI, so it has to be one stable URL a cold load can land on.
@@ -2775,12 +3508,8 @@ export function App() {
 				// The URL Studio already opens from the "not authorized to upload" dialog.
 				// A client-side route like /moderation: not in run_worker_first, so a cold
 				// load falls through to the SPA shell. The page shows one account's own
-				// status to whoever is signed in, and the whitelist editor only to staff.
+				// status to whoever is signed in; the whitelist editors are on /admin.
 				<StudioAccessPage account={account} navigate={navigate} />
-			) : path === '/studio/avatar-upload' || path === '/studio/avatar-upload/' ? (
-				// Studio-access holders only; the page asks `/api/studio-access` and the upload
-				// endpoint re-checks. A client-side route, so a cold load falls through to the SPA shell.
-				<AvatarUploadPage account={account} navigate={navigate} />
 			) : path === '/events' || path === '/events/' ? (
 				// Public, and a client-side route like /stats: not in `run_worker_first`, so a
 				// cold load falls through to the SPA shell. Waits on the config because its
@@ -2822,11 +3551,27 @@ export function App() {
 			) : imageId !== null ? (
 				// A photo's own link. Public images only, read without the session (see
 				// ImagePage); a client-side route, so a cold load falls through to the SPA shell.
-				<ImagePage imageId={imageId} config={config} />
+				<ImagePage imageId={imageId} config={config} navigate={navigate} />
 			) : lookupUsername !== null ? (
-				<PlayerPage username={lookupUsername} config={config} navigate={navigate} />
+				<PlayerPage
+					username={lookupUsername}
+					edit={isUserEditPath(path)}
+					viewer={account}
+					config={config}
+					navigate={navigate}
+				/>
+			) : roomName !== null ? (
+				// The game's share link for a room, by name. Resolves and replaces itself with
+				// `/rooms/<id>`; a client-side route like the other `/d/` links.
+				<RoomNameRedirect name={roomName} config={config} />
 			) : roomId !== null ? (
-				<RoomPage account={account} config={config} roomId={roomId} navigate={navigate} />
+				<RoomPage
+					account={account}
+					config={config}
+					roomId={roomId}
+					edit={isRoomEditPath(path)}
+					navigate={navigate}
+				/>
 			) : (
 				// Frozen until the countdown to November 1st ends; then it is the homepage again.
 				<XmasHome>
@@ -2878,15 +3623,15 @@ function NavBar({
 	navigate: Navigate
 	onLogout: () => void
 }) {
+	// The signed-in player's own profile, which the avatar at the row's end opens.
+	const profilePath = account ? `/user/${encodeURIComponent(account.username)}` : null
 	return (
 		<header className="nav">
+			<div className="nav-backdrop" aria-hidden="true" />
 			<Link to="/" navigate={navigate} className="brand">
 				RecFlare
 			</Link>
 			<nav className="nav-links">
-				<a href={DISCORD_INVITE} target="_blank" rel="noreferrer">
-					Discord
-				</a>
 				<Link
 					to="/rooms"
 					navigate={navigate}
@@ -2919,27 +3664,13 @@ function NavBar({
 						)}
 						{isAdmin() && (
 							<Link
-								to="/settings/recroomstudio"
+								to="/admin"
 								navigate={navigate}
-								className={
-									path === '/settings/recroomstudio' || path === '/settings/recroomstudio/'
-										? 'active'
-										: ''
-								}
+								className={path === '/admin' || path === '/admin/' ? 'active' : ''}
 							>
-								Studio access
+								Admin
 							</Link>
 						)}
-						<Link
-							to="/studio/avatar-upload"
-							navigate={navigate}
-							className={path === '/studio/avatar-upload' ? 'active' : ''}
-						>
-							Upload avatar items
-						</Link>
-						<Link to="/account" navigate={navigate} className={path === '/account' ? 'active' : ''}>
-							My account
-						</Link>
 						<button className="linkish" onClick={onLogout}>
 							Sign out
 						</button>
@@ -2950,6 +3681,22 @@ function NavBar({
 					</Link>
 				)}
 				{SHOW_SEARCH && <SiteSearch navigate={navigate} />}
+				{/* The signed-in player's face, last in the row: their profile (the View side,
+				    with the photo feed; the dashboard is a tab away from there). `where()` is safe
+				    here because `account` only exists once `/account/me` answered through it. */}
+				{account && profilePath && (
+					<Link
+						to={profilePath}
+						navigate={navigate}
+						className={`nav-avatar${path === profilePath || path === '/account' ? ' active' : ''}`}
+					>
+						<img
+							src={`${where().img}/${account.profileImage}?width=96`}
+							alt={`@${account.username}`}
+							title="Your profile"
+						/>
+					</Link>
+				)}
 			</nav>
 		</header>
 	)
@@ -2963,15 +3710,19 @@ function NavBar({
  */
 const SLIDESHOW_TAKE = 10
 
-/** One of the last two weeks' most-cheered public photos plus who took it and where. */
+/** One of the last three days' most-cheered public photos plus who took it and where. */
 interface Slide {
+	/** The `SavedImageId` — the photo's own page is `/image/<id>`. */
+	id: number
 	url: string
 	username: string
 	roomName: string | null
+	/** The room's page is `/rooms/<id>`; the feed only carries photos taken in a room. */
+	roomId: number | null
 }
 
 /**
- * Loads the last two weeks' most-cheered public photos once (topped up with the newest older ones
+ * Loads the last three days' most-cheered public photos once (topped up with the newest older ones
  * in a quiet stretch). `slides === null` means still in flight.
  *
  * Waits for the config, since the feed is served by the `api` worker — the same public
@@ -2984,7 +3735,15 @@ function useSlideshow(config: SiteConfig | undefined) {
 
 	useEffect(() => {
 		if (config === undefined) return
-		type Feed = { Images?: Array<{ ImageName: string; Username: string; RoomName: string | null }> }
+		type Feed = {
+			Images?: Array<{
+				SavedImageId: number
+				ImageName: string
+				Username: string
+				RoomName: string | null
+				RoomId: number | null
+			}>
+		}
 		// Wrapped in an async call rather than started directly, because `where()` THROWS
 		// when the config didn't land — synchronously, which straight out of an effect
 		// would take the page down instead of leaving an empty stage behind the fold.
@@ -2993,9 +3752,11 @@ function useSlideshow(config: SiteConfig | undefined) {
 			const d = await call<Feed>(`${h.api}/api/images/v1/slideshow?take=${SLIDESHOW_TAKE}`)
 			setSlides(
 				(d.Images ?? []).map((i) => ({
+					id: i.SavedImageId,
 					url: `${h.img}/${i.ImageName}`,
 					username: i.Username,
 					roomName: i.RoomName,
+					roomId: i.RoomId,
 				}))
 			)
 		})().catch((e) => setError(e instanceof Error ? e.message : String(e)))
@@ -3051,15 +3812,18 @@ function Stage({
 	navigate: Navigate
 }) {
 	const [idx, setIdx] = useState(0)
+	// The photo opened full size, or null. The show holds still while one is open, so the
+	// picture behind the lightbox is the one that comes back when it closes.
+	const [zoomed, setZoomed] = useState<Slide | null>(null)
 	const count = slides?.length ?? 0
 
 	// A timeout keyed on the current slide rather than one long-lived interval: steering
 	// by hand re-arms it, so a photo you just picked gets its full six seconds.
 	useEffect(() => {
-		if (count < 2) return
+		if (count < 2 || zoomed !== null) return
 		const t = setTimeout(() => setIdx((i) => (i + 1) % count), 6000)
 		return () => clearTimeout(t)
-	}, [count, idx])
+	}, [count, idx, zoomed])
 
 	const slide = slides && slides.length > 0 ? slides[idx] : null
 	const step = (by: number) => setIdx((i) => (i + by + count) % count)
@@ -3102,21 +3866,53 @@ function Stage({
 			</div>
 			<div className="stage-show">
 				<div className="stage-frame">
+					{/* The same deal as a grid thumbnail (see PhotoGrid): a real link to the photo's
+					    page, so "open in new tab" lands where it can be reported, while a plain
+					    click zooms it here. */}
 					{slide && (
-						<img
-							className="stage-photo"
-							key={slide.url}
-							src={slide.url}
-							alt={`Photo taken in game by ${slide.username}`}
-						/>
+						<a
+							className="stage-photo-link"
+							href={`/image/${slide.id}`}
+							onClick={(e) => {
+								if (!isPlainClick(e)) return
+								e.preventDefault()
+								setZoomed(slide)
+							}}
+						>
+							<img
+								className="stage-photo"
+								key={slide.url}
+								src={slide.url}
+								alt={`Photo taken in game by ${slide.username}`}
+							/>
+						</a>
 					)}
 				</div>
+				{zoomed && (
+					<PhotoLightbox
+						imageId={zoomed.id}
+						src={zoomed.url}
+						navigate={navigate}
+						onClose={() => setZoomed(null)}
+					/>
+				)}
 				{/* Always mounted, so the frame doesn't shift down when the feed lands. */}
 				<div className="stage-foot">
 					{slide && (
 						<span className="credit">
-							Photo by @{slide.username}
-							{slide.roomName && ` in ${slide.roomName}`}
+							Photo by{' '}
+							<Link to={`/user/${encodeURIComponent(slide.username)}`} navigate={navigate}>
+								@{slide.username}
+							</Link>
+							{slide.roomName && slide.roomId != null && (
+								<>
+									{' '}
+									in{' '}
+									<Link to={`/rooms/${slide.roomId}`} navigate={navigate}>
+										^{slide.roomName}
+									</Link>
+								</>
+							)}
 						</span>
 					)}
 					{/* Arrows and a count, not a dot per photo: a dot each is wide enough to
@@ -3736,6 +4532,14 @@ function AccountPage({
 
 	return (
 		<main className="shell wide">
+			{/* The same View | Edit pair the player's own profile shows, the other way round:
+			    this is the Edit side, the profile (with the photo feed) the View. */}
+			<ViewEditTabs
+				viewTo={`/user/${encodeURIComponent(account.username)}`}
+				editTo="/account"
+				edit
+				navigate={navigate}
+			/>
 			<h1>My account</h1>
 			<Dashboard account={account} config={config} navigate={navigate} onChange={onChange} />
 		</main>
@@ -3743,23 +4547,179 @@ function AccountPage({
 }
 
 /**
- * One room's own page — what it is, how it's set up, and the subrooms inside it.
+ * `/admin`: the server-wide staff controls, in the account dashboard's tab rail but on
+ * their own page. They used to be the dashboard's last tabs, where a staff member's own
+ * settings and the server's switches shared one crowded rail. The split between the roles
+ * is: every staff member gets their own sandbox switch and the Studio access whitelists
+ * (a tab per kind); the maintenance notice, the coach message and the token drop are
+ * developers only — and
+ * `isAdmin()`/`isDeveloper()` only decide what's SHOWN, every endpoint behind a tab checks
+ * the token's role itself (`requireStaff`, `requireDeveloper`).
  *
- * The room is found in the caller's OWN list rather than read from the public
- * `GET /rooms?id=`, which is unfiltered by design (the game looks any room up that way).
- * Going through `ownedby/me` is what makes this the owner's page: a room that isn't
- * yours simply isn't in the list, so there's no second ownership rule here to drift out
- * of step with the one the mutating endpoints enforce.
+ * Gated like /moderation: a session still being checked waits, a signed-out visitor is
+ * sent to sign in, and a signed-in player who isn't staff is told so plainly.
+ */
+function AdminPage({
+	account,
+	navigate,
+}: {
+	account: SelfAccount | null | undefined
+	navigate: Navigate
+}) {
+	if (account === undefined) {
+		return (
+			<main className="shell wide">
+				<section className="card">
+					<p className="muted">Checking your session…</p>
+				</section>
+			</main>
+		)
+	}
+	if (account === null) {
+		return (
+			<main className="shell">
+				<section className="card">
+					<h1>Admin</h1>
+					<p className="muted">You need to be signed in to use the admin tools.</p>
+					<button onClick={() => navigate('/login')}>Sign in</button>
+				</section>
+			</main>
+		)
+	}
+	if (!isAdmin()) {
+		return (
+			<main className="shell">
+				<section className="card">
+					<h1>Admin</h1>
+					<p className="muted">
+						This area is for staff. Your account doesn&apos;t have the moderator or developer role.
+					</p>
+				</section>
+			</main>
+		)
+	}
+	return (
+		<main className="shell wide">
+			<h1>Admin</h1>
+			<AdminTabs account={account} navigate={navigate} />
+		</main>
+	)
+}
+
+/** The admin page's rail and panels; only rendered for staff (see AdminPage). */
+function AdminTabs({ account, navigate }: { account: SelfAccount; navigate: Navigate }) {
+	const developer = isDeveloper()
+	const sections = [
+		// Developer-only: the broadcasts speak to every player or as the Coach (notify refuses
+		// moderators), and the drop mints tokens (www's route is developer-only).
+		...(developer
+			? [
+					{ id: 'maintenance', label: 'Server maintenance', render: () => <MaintenanceForm /> },
+					{ id: 'coach', label: 'Coach message', render: () => <CoachMessageForm /> },
+					{
+						id: 'tokens',
+						label: 'Token drop',
+						// Two audiences for one gift: whoever is online now, or whoever holds a Discord role.
+						render: () => (
+							<>
+								<TokenDropForm />
+								<RoleTokenDropForm />
+								<SupporterBonusCard />
+								<DiscordRoleSyncCard />
+							</>
+						),
+					},
+					// The upload is signed by a developer-only route; the file then goes to R2 directly.
+					{ id: 'video', label: 'Video upload', render: () => <VideoUploadForm /> },
+				]
+			: []),
+		// The hand-curated discovery rows ("Featured This Week", "Rooms We Love", …).
+		{ id: 'lists', label: 'Curated lists', render: () => <CuratedListsPanel /> },
+		// The two roles a developer hands out, a list each (sandbox players are under Sandbox).
+		...(developer
+			? [
+					{
+						id: 'moderators',
+						label: 'Moderators',
+						render: () => <AccountFlagPanel flag="isModerator" navigate={navigate} />,
+					},
+					{
+						id: 'influencers',
+						label: 'Influencers',
+						render: () => <AccountFlagPanel flag="isInfluencer" navigate={navigate} />,
+					},
+				]
+			: []),
+		// The Studio / Avatar Studio / screen-share whitelists, a tab each. Their public
+		// face — one account's own status — stays at /settings/recroomstudio, the URL Studio
+		// opens.
+		...STUDIO_ACCESS_KINDS.map(({ kind, label }) => ({
+			id: `access:${kind}`,
+			label,
+			render: () => <StudioAccessPanel kind={kind} account={account} navigate={navigate} />,
+		})),
+		// The staff member's OWN voice-server pool; a developer also gets the list of everyone
+		// in it, to add and remove testers.
+		{
+			id: 'sandbox',
+			label: 'Sandbox',
+			render: () => (
+				<>
+					<SandboxForm />
+					{developer && <AccountFlagPanel flag="isSandbox" navigate={navigate} />}
+				</>
+			),
+		},
+	]
+	const [active, setActive] = useState(sections[0].id)
+	const current = sections.find((s) => s.id === active) ?? sections[0]
+
+	return (
+		<div className="workspace">
+			<nav className="vtabs">
+				{sections.map((s) => (
+					<button
+						key={s.id}
+						className={s.id === active ? 'active' : ''}
+						onClick={() => setActive(s.id)}
+					>
+						{s.label}
+					</button>
+				))}
+			</nav>
+			<div className="panel">{current.render()}</div>
+		</div>
+	)
+}
+
+/**
+ * One room's pages: the VIEW at `/rooms/<id>` — what the room is, and the photos taken in
+ * it, the same for everyone including its owner — and the EDIT at `/rooms/<id>/edit`:
+ * the image upload, the settings and the subrooms with their saves, plus the staff tools
+ * for staff. Owners get the pair on their own rooms; staff on every room, since the edit
+ * page is where they act on one. The two used to be one page that
+ * picked by ownership, which left an owner with no way to see their own room as a visitor
+ * does (the photo feed is only on the view) and a staff owner with no staff tools (only on
+ * the view, which they never got).
+ *
+ * Ownership is decided by the caller's OWN list rather than the public `GET /rooms?id=`,
+ * which is unfiltered by design (the game looks any room up that way). A room that isn't
+ * yours simply isn't in the list, so there's no second ownership rule here to drift out of
+ * step with the one the mutating endpoints enforce — and `/edit` on someone else's room is
+ * just the view, unless you're staff.
  */
 function RoomPage({
 	account,
 	config,
 	roomId,
+	edit,
 	navigate,
 }: {
 	account: SelfAccount | null | undefined
 	config: SiteConfig | undefined
 	roomId: number
+	/** The `/edit` path: the owner's editor rather than the view. */
+	edit: boolean
 	navigate: Navigate
 }) {
 	// undefined = not fetched yet; null = no such room.
@@ -3798,6 +4758,10 @@ function RoomPage({
 	const owned = mine?.find((r) => r.RoomId === roomId)
 	const settled =
 		room !== undefined && (account === null || (account !== undefined && mine !== null))
+	// Edits (the owner's and the staff tools') answer with the whole updated room, so
+	// swapping it into the list is enough — no re-fetch, and the other rooms keep their place.
+	const replaceOwned = (updated: OwnedRoom) =>
+		setMine((current) => (current ?? []).map((r) => (r.RoomId === updated.RoomId ? updated : r)))
 
 	if (takenDown !== null) {
 		return (
@@ -3826,25 +4790,61 @@ function RoomPage({
 		)
 	}
 
-	if (owned) {
+	// The rooms with a View | Edit pair: the caller's own, and — for staff, who act on rooms
+	// from the edit page — any room at all. `rooms` checks the role itself on every write the
+	// edit page makes, and audits a staff edit to a room they don't manage.
+	const editable = owned ?? (isAdmin() && room ? room : null)
+	const replaceEditable = owned ? replaceOwned : setRoom
+	const tabs = (isEdit: boolean) => (
+		<ViewEditTabs
+			viewTo={`/rooms/${roomId}`}
+			editTo={`/rooms/${roomId}/edit`}
+			edit={isEdit}
+			back={owned ? { to: '/account', label: 'My rooms' } : undefined}
+			navigate={navigate}
+		/>
+	)
+
+	if (editable && edit) {
 		return (
 			<main className="shell wide">
-				<p className="backlink">
-					<Link to="/account" navigate={navigate}>
-						← My rooms
-					</Link>
-				</p>
+				{tabs(true)}
 				<RoomDetail
-					room={owned}
+					room={editable}
 					imgHost={where().img}
 					cdnHost={where().cdn}
-					// A save answers with the whole updated room, so swapping it into the list
-					// is enough — no re-fetch, and the other rooms keep their place.
-					onRoomChange={(updated) =>
-						setMine((current) =>
-							(current ?? []).map((r) => (r.RoomId === updated.RoomId ? updated : r))
-						)
-					}
+					onRoomChange={replaceEditable}
+				/>
+				{/* Every owner may clear their room's instances; `ownedby/me` is the managers'
+				    list (creator and co-owners), the same set the endpoint admits. Staff may
+				    clear any room's. */}
+				<ClearInstances room={editable} />
+				{/* The staff tools sit with the rest of the controls on the edit page, so the
+				    view stays the one everyone else sees. */}
+				{isAdmin() && (
+					<StaffRoomTools
+						room={editable}
+						clearInstances={false}
+						onTakenDown={() => setTakenDown(editable.Name)}
+						onRoomChange={replaceEditable}
+					/>
+				)}
+			</main>
+		)
+	}
+
+	if (editable) {
+		// The owner's own list is the copy shown, so the view can't be told "private or
+		// missing" about a room the owner has unpublished, and an edit is reflected on return.
+		return (
+			<main className="shell wide">
+				{tabs(false)}
+				<PublicRoomView
+					room={editable}
+					staffTools={false}
+					navigate={navigate}
+					onTakenDown={() => setTakenDown(editable.Name)}
+					onRoomChange={replaceEditable}
 				/>
 			</main>
 		)
@@ -3853,12 +4853,10 @@ function RoomPage({
 	// Unlisted rooms are reachable by link, which is what a URL is. Everything else that
 	// isn't Public is somebody's private space, and gets the same sentence a missing room
 	// does: which of the two it is answers a question a stranger has no business asking.
-	// Staff see it anyway — an unpublished room still needs its staff tools (the delete).
+	// (Staff never get here: every room is `editable` to them, above.)
 	const visible =
 		room !== null &&
-		(isAdmin() ||
-			room.Accessibility === Accessibility.Public ||
-			room.Accessibility === Accessibility.Unlisted)
+		(room.Accessibility === Accessibility.Public || room.Accessibility === Accessibility.Unlisted)
 
 	return (
 		<main className="shell wide">
@@ -3879,38 +4877,81 @@ function RoomPage({
 }
 
 /**
+ * The way between a thing's two pages — a room's (RoomPage) or a player's (PlayerPage): an
+ * optional breadcrumb on the left, and a View | Edit pair on the right with the current page
+ * lit. A tab, not a word in the breadcrumb, since switching pages is the thing the reader
+ * who sees it comes here to do.
+ */
+function ViewEditTabs({
+	viewTo,
+	editTo,
+	edit,
+	back,
+	navigate,
+}: {
+	viewTo: string
+	editTo: string
+	/** Which of the two is the current page. */
+	edit: boolean
+	back?: { to: string; label: string }
+	navigate: Navigate
+}) {
+	return (
+		<div className="page-nav">
+			{back ? (
+				<p className="backlink">
+					<Link to={back.to} navigate={navigate}>
+						← {back.label}
+					</Link>
+				</p>
+			) : (
+				<span />
+			)}
+			<nav className="page-tabs" aria-label="Pages">
+				<Link to={viewTo} navigate={navigate} className={edit ? '' : 'active'}>
+					View
+				</Link>
+				<Link to={editTo} navigate={navigate} className={edit ? 'active' : ''}>
+					Edit
+				</Link>
+			</nav>
+		</div>
+	)
+}
+
+/**
  * A room as anyone sees it: the same hero the owner's page draws, with the creator linked
  * to their profile in place of the upload control, then the room's public facts and the
  * photos players took in it — read-only, since nothing here is the viewer's to change.
  * No subroom list: a visitor has no use for the room's internals, and the owner gets them
  * (with the scene-data tool) on their own page instead.
+ *
+ * The staff tools are appended for staff unless `staffTools` is false — the owner's view
+ * of their own room, where they sit on the edit page instead.
  */
 function PublicRoomView({
 	room,
+	staffTools = true,
 	navigate,
 	onTakenDown,
 	onRoomChange,
 }: {
 	room: OwnedRoom
+	staffTools?: boolean
 	navigate: Navigate
 	onTakenDown: () => void
 	/** A staff edit answers with the updated room; the page re-renders from it. */
 	onRoomChange: (room: OwnedRoom) => void
 }) {
 	const [creator, setCreator] = useState<{ username: string; displayName: string } | null>(null)
-	const [photos, setPhotos] = useState<PublicPhoto[] | null>(null)
 	const created = new Date(room.CreatedAt)
 
 	useEffect(() => {
 		setCreator(null)
-		setPhotos(null)
 		void usernamesFor([room.CreatorAccountId]).then((names) =>
 			setCreator(names.get(room.CreatorAccountId) ?? null)
 		)
-		void fetchRoomPhotos(room.RoomId)
-			.then(setPhotos)
-			.catch(() => setPhotos([]))
-	}, [room.RoomId, room.CreatorAccountId])
+	}, [room.CreatorAccountId])
 
 	return (
 		<>
@@ -3936,10 +4977,7 @@ function PublicRoomView({
 					)}
 					<p className="room-stats">
 						{room.Stats.VisitCount.toLocaleString()} visit
-						{room.Stats.VisitCount === 1 ? '' : 's'} · {room.Stats.FavoriteCount.toLocaleString()}{' '}
-						favourite
-						{room.Stats.FavoriteCount === 1 ? '' : 's'} · {room.Stats.CheerCount.toLocaleString()}{' '}
-						cheer{room.Stats.CheerCount === 1 ? '' : 's'}
+						{room.Stats.VisitCount === 1 ? '' : 's'} · <RoomInteractions room={room} />
 					</p>
 				</div>
 			</section>
@@ -3960,26 +4998,292 @@ function PublicRoomView({
 
 			<section className="card">
 				<h2>Photos taken here</h2>
-				{photos === null ? (
-					<p className="muted">Loading…</p>
-				) : photos.length === 0 ? (
-					<p className="muted">Nobody has taken a photo here yet.</p>
-				) : (
-					<PhotoGrid photos={photos} />
-				)}
+				<PhotoFeed
+					feedKey={`room:${room.RoomId}`}
+					loadPage={(skip, take) => fetchRoomPhotos(room.RoomId, skip, take)}
+					empty="Nobody has taken a photo here yet."
+					cheerable
+				/>
 			</section>
 
-			{/* Staff only, and cosmetic: hidden for everyone else, but `rooms` checks the token's
-			    role itself on the DELETE, the accessibility PUT and the listing PUT. */}
-			{isAdmin() && (
-				<>
-					{isDeveloper() && <StaffRoomTokens room={room} />}
-					<StaffListing room={room} onRoomChange={onRoomChange} />
-					<StaffUnpublish room={room} onRoomChange={onRoomChange} />
-					<StaffClearInstances room={room} />
-					<StaffTakedown room={room} onTakenDown={onTakenDown} />
-				</>
+			{staffTools && isAdmin() && (
+				<StaffRoomTools room={room} onTakenDown={onTakenDown} onRoomChange={onRoomChange} />
 			)}
+		</>
+	)
+}
+
+/** The caller's cheer/favourite on a room — `rooms`' `InteractionDto`. */
+interface RoomInteraction {
+	Cheered: boolean
+	Favorited: boolean
+}
+
+type RoomInteractionKind = 'cheer' | 'favorite'
+
+/**
+ * Set or clear the caller's cheer or favourite on a room through the game's own endpoints.
+ * Setting is the PUT, which TOGGLES, so it's only sent when the flag is known to be clear;
+ * clearing is the DELETE, which is idempotent. Both answer the resulting interaction.
+ */
+const setRoomInteraction = (
+	roomId: number,
+	kind: RoomInteractionKind,
+	on: boolean
+): Promise<RoomInteraction> =>
+	call<RoomInteraction>(`${where().rooms}/rooms/${roomId}/interactionby/me/${kind}`, {
+		method: on ? 'PUT' : 'DELETE',
+		authed: true,
+	})
+
+/**
+ * The room's cheer and favourite counts. For a signed-in viewer each is a button that
+ * cheers (👍) or favourites (★) the room as the game does; signed out they're plain counts.
+ *
+ * The counts are the room's as of loading, moved by one when the server reports the flag
+ * changed — the interaction routes answer the flags, not the room's new totals.
+ */
+function RoomInteractions({ room }: { room: OwnedRoom }) {
+	const signedIn = hasToken()
+	// null until the viewer's state is known (or forever, signed out).
+	const [mine, setMine] = useState<RoomInteraction | null>(null)
+	const [delta, setDelta] = useState({ cheer: 0, favorite: 0 })
+	const [pending, setPending] = useState<RoomInteractionKind | null>(null)
+	const [error, setError] = useState('')
+
+	useEffect(() => {
+		setMine(null)
+		setDelta({ cheer: 0, favorite: 0 })
+		setError('')
+		if (!signedIn) return
+		let stale = false
+		void call<RoomInteraction>(`${where().rooms}/rooms/${room.RoomId}/interactionby/me`, {
+			authed: true,
+		})
+			.then((i) => {
+				if (!stale) setMine(i)
+			})
+			.catch(() => {})
+		return () => {
+			stale = true
+		}
+	}, [room.RoomId, signedIn])
+
+	const toggle = async (kind: RoomInteractionKind) => {
+		if (mine === null || pending !== null) return
+		const field = kind === 'cheer' ? 'Cheered' : 'Favorited'
+		const was = mine[field]
+		setPending(kind)
+		setError('')
+		try {
+			const next = await setRoomInteraction(room.RoomId, kind, !was)
+			setMine(next)
+			if (next[field] !== was) {
+				setDelta((d) => ({ ...d, [kind]: d[kind] + (next[field] ? 1 : -1) }))
+			}
+		} catch (err) {
+			setError(err instanceof Error ? err.message : String(err))
+		} finally {
+			setPending(null)
+		}
+	}
+
+	const favorites = Math.max(0, room.Stats.FavoriteCount + delta.favorite)
+	const cheers = Math.max(0, room.Stats.CheerCount + delta.cheer)
+	const favoriteLabel = `${favorites.toLocaleString()} favourite${favorites === 1 ? '' : 's'}`
+	const cheerLabel = `${cheers.toLocaleString()} cheer${cheers === 1 ? '' : 's'}`
+
+	if (!signedIn || mine === null) {
+		return (
+			<>
+				<span title={signedIn ? undefined : 'Sign in to cheer'}>{cheerLabel}</span> ·{' '}
+				<span title={signedIn ? undefined : 'Sign in to favourite'}>{favoriteLabel}</span>
+			</>
+		)
+	}
+	return (
+		<>
+			<button
+				type="button"
+				className={`room-interact${mine.Cheered ? ' on' : ''}`}
+				aria-pressed={mine.Cheered}
+				title={mine.Cheered ? 'Remove cheer' : 'Cheer this room'}
+				disabled={pending !== null}
+				onClick={() => void toggle('cheer')}
+			>
+				<span aria-hidden="true">👍</span> {cheerLabel}
+			</button>{' '}
+			·{' '}
+			<button
+				type="button"
+				className={`room-interact${mine.Favorited ? ' on' : ''}`}
+				aria-pressed={mine.Favorited}
+				title={mine.Favorited ? 'Remove from favourites' : 'Favourite this room'}
+				disabled={pending !== null}
+				onClick={() => void toggle('favorite')}
+			>
+				<span aria-hidden="true">{mine.Favorited ? '★' : '☆'}</span> {favoriteLabel}
+			</button>
+			{error && <span className="error"> {error}</span>}
+		</>
+	)
+}
+
+/**
+ * How many photos a feed asks for at once: a full three-by-three grid to open on, then
+ * eight rows at a time as the reader scrolls — the first page decides how fast the page
+ * appears, the rest how often the feed goes back to the api.
+ */
+const PHOTO_FIRST_PAGE = 9
+const PHOTO_PAGE = 24
+
+/** The `skip`/`take` of a feed's n-th page (from 1), given the smaller first page. */
+function photoPage(page: number): { skip: number; take: number } {
+	return page === 1
+		? { skip: 0, take: PHOTO_FIRST_PAGE }
+		: { skip: PHOTO_FIRST_PAGE + (page - 2) * PHOTO_PAGE, take: PHOTO_PAGE }
+}
+
+/**
+ * A photo feed — a room's, or a player's — newest first, loaded a page at a time as the
+ * reader scrolls: a busy room or a keen photographer has thousands, and the feeds used to
+ * fetch them all (well, the api's first hundred) up front and lay every thumbnail out at
+ * once. A sentinel under the grid asks for the next page when it comes within a screen of
+ * view, until a page comes back short.
+ *
+ * `loadPage` is the api call for one page (`skip`, `take`); `feedKey` names what's being
+ * listed, and a change to it starts the feed over. The function itself may be a fresh
+ * closure every render — it's read when a page is fetched, not depended on.
+ */
+function PhotoFeed({
+	feedKey,
+	loadPage,
+	empty,
+	cheerable = false,
+	navigate,
+}: {
+	feedKey: string
+	loadPage: (skip: number, take: number) => Promise<PublicPhoto[]>
+	/** The line shown when the first page is empty. */
+	empty: string
+	/** Passed to the grid: show cheer counts, and let a signed-in viewer cheer. */
+	cheerable?: boolean
+	/** Passed to the grid: caption each photo with a link to its room. */
+	navigate?: Navigate
+}) {
+	const load = useRef(loadPage)
+	load.current = loadPage
+	// null = the first page hasn't landed. Later pages are appended.
+	const [photos, setPhotos] = useState<PublicPhoto[] | null>(null)
+	// How many pages the reader has scrolled for; each increment fetches one.
+	const [pages, setPages] = useState(1)
+	// Set by a short page: there's nothing after it, so stop watching the sentinel.
+	const [exhausted, setExhausted] = useState(false)
+	const [failed, setFailed] = useState(false)
+	const sentinel = useRef<HTMLParagraphElement>(null)
+
+	useEffect(() => {
+		// A different room or player: start the feed over.
+		setPhotos(null)
+		setPages(1)
+		setExhausted(false)
+		setFailed(false)
+	}, [feedKey])
+
+	useEffect(() => {
+		// A page that lands after the feed changed (or after this page was re-requested)
+		// is dropped: appending it would mix two feeds' photos.
+		let stale = false
+		const { skip, take } = photoPage(pages)
+		void load
+			.current(skip, take)
+			.then((page) => {
+				if (stale) return
+				setPhotos((current) => {
+					// A photo taken between two page loads shifts the feed by one, so the
+					// next page's first row repeats the last one's; keep one of each.
+					const seen = new Set((current ?? []).map((p) => p.SavedImageId))
+					return [...(current ?? []), ...page.filter((p) => !seen.has(p.SavedImageId))]
+				})
+				if (page.length < take) setExhausted(true)
+			})
+			.catch(() => {
+				if (!stale) setFailed(true)
+			})
+		return () => {
+			stale = true
+		}
+	}, [feedKey, pages])
+
+	useEffect(() => {
+		// Watch the sentinel only between pages: while one is in flight `photos` is
+		// unchanged, so this doesn't re-run and can't ask for the same page twice. Once it
+		// lands the observer is remade, and a sentinel still in view asks for the next.
+		const el = sentinel.current
+		if (el === null || photos === null || exhausted || failed) return
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((e) => e.isIntersecting)) setPages((n) => n + 1)
+			},
+			// Start the fetch a screen early, so the reader rarely meets the sentinel itself.
+			{ rootMargin: '100% 0px' }
+		)
+		observer.observe(el)
+		return () => observer.disconnect()
+	}, [photos, exhausted, failed])
+
+	if (photos === null) {
+		return failed ? (
+			<p className="error">The photos couldn&apos;t be loaded.</p>
+		) : (
+			<p className="muted">Loading…</p>
+		)
+	}
+	if (photos.length === 0) {
+		return <p className="muted">{empty}</p>
+	}
+	return (
+		<>
+			<PhotoGrid photos={photos} cheerable={cheerable} navigate={navigate} />
+			{failed ? (
+				<p className="error">The rest of the photos couldn&apos;t be loaded.</p>
+			) : (
+				!exhausted && (
+					<p className="muted" ref={sentinel}>
+						Loading more…
+					</p>
+				)
+			)}
+		</>
+	)
+}
+
+/**
+ * The staff cards at the foot of a room page — the public view of someone else's room, or
+ * the edit page of a staff member's own. Staff only, and cosmetic: hidden for everyone
+ * else, but `rooms` checks the token's role itself on the DELETE, the accessibility PUT and
+ * the listing PUT.
+ */
+function StaffRoomTools({
+	room,
+	clearInstances = true,
+	onTakenDown,
+	onRoomChange,
+}: {
+	room: OwnedRoom
+	/** False where the page already shows the owner's own Instances card (the edit page). */
+	clearInstances?: boolean
+	onTakenDown: () => void
+	onRoomChange: (room: OwnedRoom) => void
+}) {
+	return (
+		<>
+			{isDeveloper() && <StaffRoomTokens room={room} />}
+			<StaffListing room={room} onRoomChange={onRoomChange} />
+			<StaffUnpublish room={room} onRoomChange={onRoomChange} />
+			{clearInstances && <ClearInstances room={room} />}
+			{/* Developer-only; `rooms` refuses a moderator's delete. */}
+			{isDeveloper() && <StaffTakedown room={room} onTakenDown={onTakenDown} />}
 		</>
 	)
 }
@@ -4039,7 +5343,8 @@ function StaffRoomTokens({ room }: { room: OwnedRoom }) {
 					</span>
 					<span className="hint">
 						Everyone in the room right now, across all of its instances. A negative amount takes
-						tokens back, skipping anyone who can&apos;t spare it.
+						tokens back, skipping anyone who can&apos;t spare it. Up to{' '}
+						{MAX_TOKEN_DROP.toLocaleString()} each, either way.
 					</span>
 				</label>
 				<label>
@@ -4183,10 +5488,12 @@ function StaffUnpublish({
 }
 
 /**
- * Delete every instance of the room, for one whose sessions are stuck. Two steps, like the
- * dorm clear: nothing is lost for good, but anyone inside is cut off from their session.
+ * Clear a room's live instances — the one room control shared by staff and the room's own
+ * managers (`match` `POST /room/:roomId/instances/clear` checks which the caller is), so an
+ * owner can unstick their room from the edit page without asking a moderator. Everyone
+ * inside is re-matchmade into a fresh instance. Two steps, like the dorm clear.
  */
-function StaffClearInstances({ room }: { room: OwnedRoom }) {
+function ClearInstances({ room }: { room: OwnedRoom }) {
 	const [confirming, setConfirming] = useState(false)
 	const { pending, error, done, run } = useAction()
 
@@ -4194,8 +5501,8 @@ function StaffClearInstances({ room }: { room: OwnedRoom }) {
 		<section className="card">
 			<h2>Instances</h2>
 			<p className="hint">
-				Deletes every instance of this room, including ones with players in them. The next player to
-				join gets a fresh instance.
+				Deletes every instance of this room and matchmakes everyone who was inside into a fresh one
+				— the fix for a room whose sessions are stuck.
 			</p>
 			<div className="mod-filter-actions">
 				{confirming ? (
@@ -4205,15 +5512,29 @@ function StaffClearInstances({ room }: { room: OwnedRoom }) {
 							disabled={pending}
 							onClick={() =>
 								void run(async () => {
-									const res = await call<{ deleted: number[] }>(
-										`/api/staff/rooms/${room.RoomId}/clear-instances`,
-										{ authed: true, method: 'POST' }
-									)
+									const res = await call<{
+										deleted: number[]
+										players: Array<{ playerId: number; roomInstanceId?: number }>
+									}>(`${where().match}/room/${room.RoomId}/instances/clear`, {
+										authed: true,
+										method: 'POST',
+									})
 									setConfirming(false)
 									const n = res.deleted.length
-									return n === 0
-										? `^${room.Name} had no instances.`
-										: `Cleared ${n} instance${n === 1 ? '' : 's'} of ^${room.Name}.`
+									const moved = res.players.filter((p) => p.roomInstanceId !== undefined).length
+									const refused = res.players.length - moved
+									const cleared =
+										n === 0
+											? `^${room.Name} had no instances.`
+											: `Cleared ${n} instance${n === 1 ? '' : 's'} of ^${room.Name}.`
+									const plural = (k: number) => `${k} player${k === 1 ? '' : 's'}`
+									return [
+										cleared,
+										moved > 0 && `Moved ${plural(moved)} into a fresh instance.`,
+										refused > 0 && `${plural(refused)} couldn't be re-matchmade.`,
+									]
+										.filter(Boolean)
+										.join(' ')
 								})
 							}
 						>
@@ -4398,7 +5719,6 @@ function RoomDetail({
 								key={sub.SubRoomId}
 								sub={sub}
 								roomId={room.RoomId}
-								roomName={room.Name}
 								cdnHost={cdnHost}
 								onRoomChange={onRoomChange}
 							/>
@@ -4414,13 +5734,11 @@ function RoomDetail({
 function SubRoomRow({
 	sub,
 	roomId,
-	roomName,
 	cdnHost,
 	onRoomChange,
 }: {
 	sub: SubRoom
 	roomId: number
-	roomName: string
 	cdnHost: string
 	onRoomChange: (room: OwnedRoom) => void
 }) {
@@ -4460,20 +5778,10 @@ function SubRoomRow({
 			{/* The published save's blob first: that's the copy of the room worth keeping,
 			    and the one the client resolves ahead of the subroom's own key. */}
 			{save?.DataBlob && (
-				<BlobDownload
-					label="Save DataBlob"
-					blobKey={save.DataBlob}
-					filename={safeFilename(roomName, name, `save-${save.SubRoomDataSaveId}`)}
-					cdnHost={cdnHost}
-				/>
+				<BlobDownload label="Save DataBlob" blobKey={save.DataBlob} cdnHost={cdnHost} />
 			)}
 			{sub.DataBlob && (
-				<BlobDownload
-					label="Subroom DataBlob"
-					blobKey={sub.DataBlob}
-					filename={safeFilename(roomName, name, 'datablob')}
-					cdnHost={cdnHost}
-				/>
+				<BlobDownload label="Subroom DataBlob" blobKey={sub.DataBlob} cdnHost={cdnHost} />
 			)}
 			<BlobUpload roomId={roomId} sub={sub} onRoomChange={onRoomChange} />
 		</li>
@@ -4487,8 +5795,8 @@ function SubRoomRow({
  * and the key it hands back is posted to the subroom's `…/data` route as
  * `SubRoomData.Filename`. So this is a room save like any other — it lands in the
  * subroom's history beside the ones the game wrote, and both endpoints are already gated
- * on the room's creator (or a co-owner), which is why there is no ownership check here:
- * the page only lists rooms that came back from `ownedby/me` in the first place.
+ * on the room's creator (or a co-owner, or staff — audited), which is why there is no
+ * ownership check here: the edit page is only drawn for rooms from `ownedby/me`, and for staff.
  *
  * Publishing is offered rather than assumed. A save normally only STAGES — players keep
  * loading the last published version until the owner publishes — and quietly making an
@@ -4798,84 +6106,32 @@ function ProfileImageUpload({
 }
 
 /**
- * A download filename built from player-supplied names, with everything that isn't a
- * word character, dot or dash flattened to a dash — a subroom can be called anything,
- * and that string is about to become a path on someone's disk.
- */
-const safeFilename = (...parts: string[]): string =>
-	`${parts.join('-').replace(/[^\w.-]+/g, '-')}.bin`
-
-/**
- * One scene-data blob: the key, and a link that downloads it from `cdn`.
+ * One scene-data blob: the key, and a plain link to it on `cdn`.
  *
- * `href` is the real CDN URL, so open-in-new-tab and right-click → Save As work like any
- * other link. The click is intercepted only to give the file a NAME: blobs are stored
- * under a date-foldered UUID, so three downloads otherwise land as three
- * indistinguishable extensionless files. The `download` attribute can't do that on its
- * own — browsers ignore it cross-origin, and `cdn` is always a different origin from the
- * website — hence fetching the bytes and saving them through an object URL.
+ * Just a link. It isn't fetched to pick a filename: `cdn` is always another origin, so the
+ * browser ignores `download`, and fetching the bytes needs CORS from whatever host serves
+ * them. When that host is the bucket's own custom domain, no worker sets that header. The
+ * file saves under its key's last segment, and `storage` gives each key an extension
+ * (`.room`, `.meta`), so the download still says what it is. The blobs are binary and served
+ * as such, so the browser downloads them instead of opening them.
  */
 function BlobDownload({
 	label,
 	blobKey,
-	filename,
 	cdnHost,
 }: {
 	label: string
 	blobKey: string
-	filename: string
 	cdnHost: string
 }) {
-	// Room build data is served under `room/` — the same prefix the storage worker
-	// uploads it to, and the one the game downloads it from.
-	const url = `${cdnHost}/room/${blobKey}`
-	const [pending, setPending] = useState(false)
-	const [error, setError] = useState('')
-
-	const download = async () => {
-		setPending(true)
-		setError('')
-		try {
-			const res = await fetch(url)
-			// The blob key is stored on the subroom, so a miss here means the object is gone
-			// from the bucket — worth saying, rather than saving a file of the 404 body.
-			if (!res.ok) throw new Error(`the CDN answered ${res.status}`)
-			const href = URL.createObjectURL(await res.blob())
-			const link = document.createElement('a')
-			link.href = href
-			link.download = filename
-			link.click()
-			// The click is dispatched synchronously but the save reads the URL after this
-			// frame, so the revoke waits a tick rather than pulling it out from under.
-			setTimeout(() => URL.revokeObjectURL(href), 0)
-		} catch (e) {
-			setError(e instanceof Error ? e.message : String(e))
-		} finally {
-			setPending(false)
-		}
-	}
-
+	// Room build data is served under `room/`, the same prefix the storage worker
+	// uploads it to and the one the game downloads it from.
 	return (
 		<div className="blob">
 			<span className="blob-label">{label}</span>
-			<a
-				className="blob-key"
-				href={url}
-				download={filename}
-				onClick={(e) => {
-					e.preventDefault()
-					void download()
-				}}
-			>
+			<a className="blob-key" href={`${cdnHost}/room/${blobKey}`} download>
 				{blobKey}
 			</a>
-			{/* Only rendered when it has something to say — an empty span would still take a
-			    gap from the flex row, leaving the key trailed by a stray space. */}
-			{pending ? (
-				<span className="blob-note">Downloading…</span>
-			) : error ? (
-				<span className="blob-note error">Couldn’t download — {error}.</span>
-			) : null}
 		</div>
 	)
 }
@@ -5089,43 +6345,93 @@ function SignupForm({
 function LoginForm({ onAuthed }: { onAuthed: (a: SelfAccount) => void }) {
 	const [username, setUsername] = useState('')
 	const [password, setPassword] = useState('')
-	const { pending, error, run } = useAction()
+	// Set once auth has accepted the password and asked for a second factor. The context is
+	// minted with it, so every code posted for this sign-in is counted against the same one.
+	const [challenge, setChallenge] = useState<{ kind: SignInChallenge; context: string } | null>(
+		null
+	)
+	const [code, setCode] = useState('')
+	const { pending, error, done, run } = useAction()
+
+	const reset = () => {
+		setChallenge(null)
+		setCode('')
+	}
 
 	return (
 		<form
 			onSubmit={(e) => {
 				e.preventDefault()
 				void run(async () => {
-					await signIn(username, password)
+					const second = challenge
+						? { kind: challenge.kind, code: code.trim(), loginContext: challenge.context }
+						: undefined
+					const asked = await signIn(username, password, second)
+					if (asked !== null) {
+						setChallenge({ kind: asked, context: challenge?.context ?? crypto.randomUUID() })
+						setCode('')
+						return asked === 'email' ? 'A security code was emailed to you.' : ''
+					}
 					onAuthed(await fetchMe())
 					return ''
 				})
 			}}
 		>
-			<label>
-				Username
-				<input
-					type="text"
-					value={username}
-					autoComplete="username"
-					onChange={(e) => setUsername(e.target.value)}
-					required
-				/>
-			</label>
-			<label>
-				Password
-				<input
-					type="password"
-					value={password}
-					autoComplete="current-password"
-					onChange={(e) => setPassword(e.target.value)}
-					required
-				/>
-			</label>
+			{challenge === null ? (
+				<>
+					<label>
+						Username
+						<input
+							type="text"
+							value={username}
+							autoComplete="username"
+							onChange={(e) => setUsername(e.target.value)}
+							required
+						/>
+					</label>
+					<label>
+						Password
+						<input
+							type="password"
+							value={password}
+							autoComplete="current-password"
+							onChange={(e) => setPassword(e.target.value)}
+							required
+						/>
+					</label>
+				</>
+			) : (
+				<>
+					<p className="muted">
+						{challenge.kind === 'totp'
+							? 'Enter the six-digit code from your authenticator app.'
+							: 'Enter the six-digit security code emailed to you. It works once, for 30 minutes.'}
+					</p>
+					<label>
+						Code
+						<input
+							type="text"
+							inputMode="numeric"
+							pattern="[0-9 ]{6,7}"
+							value={code}
+							autoComplete="one-time-code"
+							autoFocus
+							onChange={(e) => setCode(e.target.value)}
+							required
+						/>
+					</label>
+				</>
+			)}
 			{error && <p className="error">{error}</p>}
+			{done && <p className="ok">{done}</p>}
 			<button type="submit" disabled={pending}>
-				{pending ? 'Signing in…' : 'Sign in'}
+				{pending ? 'Signing in…' : challenge ? 'Verify' : 'Sign in'}
 			</button>
+			{challenge && (
+				<button type="button" className="link" onClick={reset} disabled={pending}>
+					Use a different account
+				</button>
+			)}
 		</form>
 	)
 }
@@ -5141,13 +6447,18 @@ function Dashboard({
 	navigate: Navigate
 	onChange: (a: SelfAccount) => void
 }) {
-	// The dashboard sections, shown one at a time via the left tab rail. Admin-only
-	// sections are appended when the session carries an admin role.
+	// The dashboard sections, shown one at a time via the left tab rail. A staff member's
+	// server-wide controls are NOT here — they have their own page, /admin (AdminPage), so
+	// that this stays the player's own settings whoever they are.
 	const sections = [
 		// First, so a player who just signed in lands on what they made rather than on a
 		// settings form they opened the page to avoid.
 		{ id: 'rooms', label: 'My rooms', render: () => <MyRooms navigate={navigate} /> },
-		{ id: 'photos', label: 'My photos', render: () => <MyPhotos accountId={account.accountId} /> },
+		{
+			id: 'showcase',
+			label: 'Showcased rooms',
+			render: () => <ShowcasePanel account={account} />,
+		},
 		{
 			id: 'banner',
 			label: 'Profile banner',
@@ -5169,6 +6480,14 @@ function Dashboard({
 			render: () => <EmailForm account={account} onChange={onChange} />,
 		},
 		{ id: 'password', label: 'Password', render: () => <PasswordForm /> },
+		{ id: 'two-factor', label: 'Two-factor sign-in', render: () => <TwoFactorForm /> },
+		// Shown to everyone: the panel itself tells an account without Studio access how to
+		// get it, and `studio` re-checks on upload.
+		{
+			id: 'avatar-upload',
+			label: 'Upload avatar items',
+			render: () => <AvatarUploadPanel account={account} navigate={navigate} />,
+		},
 		// Only when the operator has Discord configured — otherwise the panel has nothing to
 		// offer and the tab is a promise the server can't keep. The claim also still lives at
 		// /claim, because that URL is Discord's registered redirect and has to keep working.
@@ -5181,34 +6500,8 @@ function Dashboard({
 					},
 				]
 			: []),
-		...(isAdmin()
-			? [
-					{ id: 'maintenance', label: 'Server maintenance', render: () => <MaintenanceForm /> },
-					{ id: 'coach', label: 'Coach message', render: () => <CoachMessageForm /> },
-					// The staff member's OWN voice-server pool, not a thing done to anyone else.
-					{ id: 'sandbox', label: 'Sandbox', render: () => <SandboxForm /> },
-				]
-			: []),
-		// Narrower than the two above: the drop mints tokens, and www's route is developer-only.
-		...(isDeveloper()
-			? [
-					{
-						id: 'tokens',
-						label: 'Token drop',
-						// Two audiences for one gift: whoever is online now, or whoever holds a Discord role.
-						render: () => (
-							<>
-								<TokenDropForm />
-								<RoleTokenDropForm />
-								<SupporterBonusCard />
-								<DiscordRoleSyncCard />
-							</>
-						),
-					},
-				]
-			: []),
-		// Last, below even the staff tabs: the way out sits at the bottom of the rail, where
-		// nobody reaches it by accident while looking for a setting.
+		// Last: the way out sits at the bottom of the rail, where nobody reaches it by
+		// accident while looking for a setting.
 		{
 			id: 'delete',
 			label: 'Delete account',
@@ -5299,40 +6592,324 @@ function MyRooms({ navigate }: { navigate: Navigate }) {
 	)
 }
 
+/** How many matches {@link RoomPicker} lists at once; typing narrows past it. */
+const ROOM_PICKER_TAKE = 8
+
+/** Why a room can't be showcased, or null when it can. */
+function showcaseIneligibility(room: OwnedRoom): string | null {
+	if (room.ExcludeFromLists) return 'unlisted by staff'
+	if (room.Accessibility !== Accessibility.Public) {
+		return `${accessibilityLabel(room.Accessibility)} — make it public to showcase it`
+	}
+	return null
+}
+
 /**
- * The photos the signed-in player has taken — the same grid their profile shows, private
- * ones included.
- *
- * It reads the same list the profile does (`/api/images/v4/player/:id`); what makes it the
- * owner's view is the session token going with the request, which `api` matches against
- * the id (see fetchPlayerPhotos). The private ones are marked in the grid; there is no
- * way to change a photo's privacy here yet — that's still done in game.
+ * Pick one of the player's rooms by typing its name — a combobox over the rooms already
+ * fetched, so nothing is asked of the server per keystroke. Matches rank a name that STARTS
+ * with the query first, then one with a word that does, then any that contain it; a room
+ * that can't be showcased is still listed (so "where's my room?" has an answer) but
+ * disabled with the reason. Rooms already picked are left out. An empty box suggests the
+ * first few, so a player with a handful of rooms needn't type at all.
  */
-function MyPhotos({ accountId }: { accountId: number }) {
-	const [photos, setPhotos] = useState<PublicPhoto[] | null>(null)
-	const [error, setError] = useState('')
+function RoomPicker({
+	rooms,
+	picked,
+	full,
+	onPick,
+}: {
+	rooms: OwnedRoom[]
+	picked: number[]
+	full: boolean
+	onPick: (roomId: number) => void
+}) {
+	const [query, setQuery] = useState('')
+	const [open, setOpen] = useState(false)
+	const [active, setActive] = useState(0)
+	const containerRef = useRef<HTMLDivElement>(null)
+	const inputRef = useRef<HTMLInputElement>(null)
+	const listId = 'room-picker-list'
+
+	// A leading `^` is how room names are written in game; it isn't part of the name.
+	const needle = query.trim().replace(/^\^/, '').toLowerCase()
+	const matches = useMemo(() => {
+		const rank = (name: string) => {
+			const n = name.toLowerCase()
+			if (needle === '') return 0
+			if (n.startsWith(needle)) return 0
+			if (n.split(/[\s_\-.]+/).some((word) => word.startsWith(needle))) return 1
+			return n.includes(needle) ? 2 : -1
+		}
+		return rooms
+			.filter((r) => !picked.includes(r.RoomId))
+			.map((room) => ({ room, rank: rank(room.Name), why: showcaseIneligibility(room) }))
+			.filter((m) => m.rank >= 0)
+			.sort(
+				(a, b) =>
+					a.rank - b.rank ||
+					Number(a.why !== null) - Number(b.why !== null) ||
+					a.room.Name.localeCompare(b.room.Name)
+			)
+	}, [rooms, picked, needle])
+	const shown = matches.slice(0, ROOM_PICKER_TAKE)
+	const more = matches.length - shown.length
+
+	useEffect(() => setActive(0), [needle])
 
 	useEffect(() => {
-		void fetchPlayerPhotos(accountId)
-			.then(setPhotos)
+		if (!open) return
+		const onPointerDown = (e: PointerEvent) => {
+			if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+				setOpen(false)
+			}
+		}
+		document.addEventListener('pointerdown', onPointerDown)
+		return () => document.removeEventListener('pointerdown', onPointerDown)
+	}, [open])
+
+	const choose = (room: OwnedRoom) => {
+		if (showcaseIneligibility(room) !== null) return
+		onPick(room.RoomId)
+		setQuery('')
+		setActive(0)
+		inputRef.current?.focus()
+	}
+
+	// Arrow keys step over disabled rows, so Enter always lands on something pickable.
+	const step = (by: number) => {
+		if (shown.length === 0) return
+		let i = active
+		for (let n = 0; n < shown.length; n++) {
+			i = (i + by + shown.length) % shown.length
+			if (shown[i]!.why === null) break
+		}
+		setActive(i)
+	}
+
+	const expanded = open && !full
+	return (
+		<div className="room-picker" ref={containerRef}>
+			<input
+				ref={inputRef}
+				type="search"
+				role="combobox"
+				aria-expanded={expanded}
+				aria-controls={listId}
+				aria-autocomplete="list"
+				aria-activedescendant={
+					expanded && shown[active] ? `room-picker-${shown[active].room.RoomId}` : undefined
+				}
+				placeholder={
+					full
+						? 'Showcase is full — remove a room to add another'
+						: `Search your ${rooms.length} room${rooms.length === 1 ? '' : 's'}…`
+				}
+				aria-label="Search your rooms"
+				disabled={full}
+				value={query}
+				onChange={(e) => {
+					setQuery(e.target.value)
+					setOpen(true)
+				}}
+				onFocus={() => setOpen(true)}
+				onKeyDown={(e) => {
+					if (e.key === 'ArrowDown') {
+						e.preventDefault()
+						if (!open) setOpen(true)
+						else step(1)
+					} else if (e.key === 'ArrowUp') {
+						e.preventDefault()
+						step(-1)
+					} else if (e.key === 'Enter') {
+						e.preventDefault()
+						const target = shown[active]
+						if (expanded && target) choose(target.room)
+					} else if (e.key === 'Escape') {
+						setOpen(false)
+					}
+				}}
+			/>
+			{expanded && (
+				<div className="room-picker-panel" id={listId} role="listbox">
+					{shown.length === 0 ? (
+						<p className="site-search-empty">
+							{needle === '' ? 'Every room is already showcased.' : 'No rooms match.'}
+						</p>
+					) : (
+						shown.map(({ room, why }, i) => (
+							<button
+								key={room.RoomId}
+								id={`room-picker-${room.RoomId}`}
+								type="button"
+								role="option"
+								aria-selected={i === active}
+								aria-disabled={why !== null}
+								tabIndex={-1}
+								className={`site-search-result${i === active ? ' active' : ''}`}
+								disabled={why !== null}
+								onMouseEnter={() => why === null && setActive(i)}
+								// Keep focus in the box, so the panel stays open for the next pick.
+								onMouseDown={(e) => e.preventDefault()}
+								onClick={() => choose(room)}
+							>
+								<img
+									className="site-search-thumb"
+									src={`${where().img}/${room.ImageName}?width=128`}
+									alt=""
+								/>
+								<span>
+									<span className="site-search-name">^{room.Name}</span>
+									<span className="site-search-sub">
+										{why ?? accessibilityLabel(room.Accessibility)}
+									</span>
+								</span>
+							</button>
+						))
+					)}
+					{more > 0 && (
+						<p className="site-search-empty">{more} more — keep typing to narrow it down.</p>
+					)}
+				</div>
+			)}
+		</div>
+	)
+}
+
+/** How many rooms a showcase holds — `MAX_SHOWCASED_ROOMS`, which www's PUT enforces. */
+const MAX_SHOWCASED = 5
+
+/**
+ * The rooms on the player's profile showcase — the rail the game draws from `rooms`'
+ * `GET /showcase/:playerId`, which this reads too. Picked here because the game has no screen
+ * for it: tick up to five, order them, and Save replaces the whole list
+ * (`PUT /api/account/showcase` on www). Only PUBLIC rooms the player CREATED are offered —
+ * "My rooms" also lists co-owned rooms, which www refuses, and the showcase endpoint serves
+ * only public rooms, so a private pick would vanish on reload. Rooms are added through
+ * {@link RoomPicker}, which searches them by name rather than listing them all — a creator
+ * with dozens of rooms would otherwise scroll a wall of checkboxes.
+ */
+function ShowcasePanel({ account }: { account: SelfAccount }) {
+	const [rooms, setRooms] = useState<OwnedRoom[] | null>(null)
+	const [saved, setSaved] = useState<number[] | null>(null)
+	const [picks, setPicks] = useState<number[]>([])
+	const [error, setError] = useState('')
+	const save = useAction()
+	const max = MAX_SHOWCASED
+
+	useEffect(() => {
+		void Promise.all([
+			fetchMyRooms(),
+			call<number[]>(`${where().rooms}/showcase/${account.accountId}`),
+		])
+			.then(([mine, showcase]) => {
+				const ids = Array.isArray(showcase) ? showcase : []
+				setRooms(mine.filter((r) => r.CreatorAccountId === account.accountId))
+				setSaved(ids)
+				setPicks(ids)
+			})
 			.catch((e) => setError(e instanceof Error ? e.message : String(e)))
-	}, [accountId])
+	}, [account.accountId])
+
+	const dirty =
+		saved !== null && (saved.length !== picks.length || saved.some((id, i) => id !== picks[i]))
+	const byId = new Map((rooms ?? []).map((r) => [r.RoomId, r] as const))
+
+	const toggle = (roomId: number) =>
+		setPicks(picks.includes(roomId) ? picks.filter((id) => id !== roomId) : [...picks, roomId])
+
+	const move = (index: number, by: number) => {
+		const to = index + by
+		if (to < 0 || to >= picks.length) return
+		const next = [...picks]
+		;[next[index], next[to]] = [next[to], next[index]]
+		setPicks(next)
+	}
+
+	const submit = () =>
+		void save.run(async () => {
+			const result = await call<{ roomIds: number[] }>('/api/account/showcase', {
+				method: 'PUT',
+				authed: true,
+				json: { roomIds: picks },
+			})
+			setSaved(result.roomIds)
+			setPicks(result.roomIds)
+			return result.roomIds.length === 0
+				? 'Showcase cleared.'
+				: `Showcasing ${result.roomIds.length} room${result.roomIds.length === 1 ? '' : 's'}.`
+		})
 
 	return (
 		<section className="card">
-			<h2>My photos</h2>
+			<h2>Showcased rooms</h2>
 			<p className="muted">
-				The photos you&apos;ve taken in game, newest first. Ones you keep private are marked; only
-				you can see them here.
+				Pick up to {max} of your rooms to feature on your profile in game, in the order shown. Only
+				rooms you made can be showcased, and only public ones appear.
 			</p>
 			{error ? (
 				<p className="error">{error}</p>
-			) : photos === null ? (
+			) : rooms === null || saved === null ? (
 				<p className="muted">Loading…</p>
-			) : photos.length === 0 ? (
-				<p className="muted">No photos yet. Photos you take in game show up here.</p>
+			) : rooms.length === 0 ? (
+				<p className="muted">
+					You haven&apos;t made a room yet, so there&apos;s nothing to showcase.
+				</p>
 			) : (
-				<PhotoGrid photos={photos} />
+				<>
+					<h3>
+						Showcase ({picks.length}/{max})
+					</h3>
+					{picks.length === 0 ? (
+						<p className="muted">Nothing showcased yet — add rooms below.</p>
+					) : (
+						<ol className="studio-access-list">
+							{picks.map((roomId, i) => {
+								const room = byId.get(roomId)
+								return (
+									<li key={roomId} className="studio-access-row">
+										<span>
+											<strong>{room ? `^${room.Name}` : `Room #${roomId}`}</strong>
+										</span>
+										<span style={{ display: 'flex', gap: 6 }}>
+											<button type="button" disabled={i === 0} onClick={() => move(i, -1)}>
+												↑
+											</button>
+											<button
+												type="button"
+												disabled={i === picks.length - 1}
+												onClick={() => move(i, 1)}
+											>
+												↓
+											</button>
+											<button type="button" onClick={() => toggle(roomId)}>
+												Remove
+											</button>
+										</span>
+									</li>
+								)
+							})}
+						</ol>
+					)}
+
+					<h3>Add a room</h3>
+					<RoomPicker
+						rooms={rooms}
+						picked={picks}
+						full={picks.length >= max}
+						onPick={(roomId) => setPicks([...picks, roomId])}
+					/>
+
+					<p style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+						<button type="button" disabled={!dirty || save.pending} onClick={submit}>
+							{save.pending ? 'Saving…' : 'Save'}
+						</button>
+						<button type="button" disabled={!dirty || save.pending} onClick={() => setPicks(saved)}>
+							Discard changes
+						</button>
+					</p>
+					{save.error && <p className="error">{save.error}</p>}
+					{save.done && !dirty && <p className="ok">{save.done}</p>}
+				</>
 			)}
 		</section>
 	)
@@ -5441,7 +7018,7 @@ function RoomCard({
 }
 
 /**
- * Admin-only: send a coach/system message, either to one player by `@username` or to
+ * Developer-only: send a coach/system message, either to one player by `@username` or to
  * everyone online.
  *
  * The two go to different endpoints because they behave differently, not just in reach:
@@ -5514,7 +7091,7 @@ function CoachMessageForm() {
 	)
 }
 
-/** Admin-only: broadcast a server-maintenance countdown to every connected client. */
+/** Developer-only: broadcast a server-maintenance countdown to every connected client. */
 function MaintenanceForm() {
 	const [minutes, setMinutes] = useState('5')
 	const { pending, error, done, run } = useAction()
@@ -5559,11 +7136,148 @@ function MaintenanceForm() {
 	)
 }
 
+/** The flags `/api/staff/account-flags` manages, one admin list each — a mirror of www's `ACCOUNT_FLAGS`. */
+const ACCOUNT_FLAG_LISTS = {
+	isModerator: {
+		title: 'Moderators',
+		noun: 'a moderator',
+		about:
+			'Everyone with the moderator role. Adding or removing someone takes effect the next time they sign in.',
+	},
+	isInfluencer: {
+		title: 'Influencers',
+		noun: 'an influencer',
+		about:
+			'Everyone with the influencer role, which also lists them in the partner program. Adding or removing someone takes effect the next time they sign in.',
+	},
+	isSandbox: {
+		title: 'Sandbox players',
+		noun: 'in the sandbox',
+		about:
+			'Everyone on the sandbox voice servers instead of the live ones. Adding or removing someone takes effect the next time they join a room.',
+	},
+} as const
+type AccountFlag = keyof typeof ACCOUNT_FLAG_LISTS
+type FlaggedAccount = { accountId: number; username: string; displayName?: string }
+
+/**
+ * Developer only: everyone holding ONE account flag, with an add-by-username form and a
+ * Remove per row — the same shape as the Studio access whitelists.
+ */
+function AccountFlagPanel({ flag, navigate }: { flag: AccountFlag; navigate: Navigate }) {
+	const { title, noun, about } = ACCOUNT_FLAG_LISTS[flag]
+	const [rows, setRows] = useState<FlaggedAccount[] | undefined>(undefined)
+	const [loadError, setLoadError] = useState('')
+	const [username, setUsername] = useState('')
+	const add = useAction()
+	const remove = useAction()
+
+	const load = useCallback(async () => {
+		try {
+			const res = await call<{ accounts: FlaggedAccount[] }>(
+				`/api/staff/account-flags?flag=${flag}`,
+				{ authed: true }
+			)
+			setRows(res.accounts)
+			setLoadError('')
+		} catch (e) {
+			setLoadError(e instanceof Error ? e.message : String(e))
+		}
+	}, [flag])
+
+	useEffect(() => {
+		setRows(undefined)
+		void load()
+	}, [load])
+
+	return (
+		<section className="card">
+			<h2>{title}</h2>
+			<p className="muted">{about}</p>
+			<form
+				onSubmit={(e) => {
+					e.preventDefault()
+					void add.run(async () => {
+						const res = await call<{ username: string; changed: string[] }>(
+							'/api/staff/account-flags',
+							{ authed: true, method: 'PUT', json: { username: username.trim(), [flag]: true } }
+						)
+						setUsername('')
+						await load()
+						return res.changed.length === 0
+							? `@${res.username} is already ${noun}.`
+							: `@${res.username} is now ${noun}.`
+					})
+				}}
+			>
+				<label>
+					Username
+					<span className="staff-gift">
+						<input
+							type="text"
+							value={username}
+							autoComplete="off"
+							spellCheck={false}
+							required
+							onChange={(e) => setUsername(e.target.value)}
+						/>
+						<button type="submit" disabled={add.pending || username.trim() === ''}>
+							{add.pending ? 'Adding…' : 'Add'}
+						</button>
+					</span>
+				</label>
+				{add.error && <p className="error">{add.error}</p>}
+				{add.done && <p className="ok">{add.done}</p>}
+			</form>
+			{loadError && <p className="error">{loadError}</p>}
+			{remove.error && <p className="error">{remove.error}</p>}
+			{remove.done && <p className="ok">{remove.done}</p>}
+			{rows === undefined ? (
+				!loadError && <p className="muted">Loading…</p>
+			) : rows.length === 0 ? (
+				<p className="muted">Nobody yet.</p>
+			) : (
+				<ul className="studio-access-list">
+					{rows.map((row) => (
+						<li key={row.accountId} className="studio-access-row">
+							<span>
+								<Link to={`/user/${encodeURIComponent(row.username)}`} navigate={navigate}>
+									<strong>@{row.username}</strong>
+								</Link>
+								{row.displayName && row.displayName !== row.username ? (
+									<span className="muted"> · {row.displayName}</span>
+								) : null}
+							</span>
+							<button
+								type="button"
+								disabled={remove.pending}
+								onClick={() =>
+									void remove.run(async () => {
+										await call('/api/staff/account-flags', {
+											authed: true,
+											method: 'PUT',
+											json: { accountId: row.accountId, [flag]: false },
+										})
+										await load()
+										return `@${row.username} is no longer ${noun}.`
+									})
+								}
+							>
+								Remove
+							</button>
+						</li>
+					))}
+				</ul>
+			)}
+		</section>
+	)
+}
+
 /**
  * Staff only: opt the signed-in account in to or out of the SANDBOX — the separate Tachyon
  * (voice) server pool `match` hands a sandbox account on every connection-info read. It is
- * the account's `isSandbox` flag, and www's route only ever sets the caller's own, so this
- * lives on the account page rather than the staff card on a profile. The current state is
+ * the account's `isSandbox` flag. This is the caller's own; a developer sets someone else's
+ * from the list under it on the same tab (`AccountFlagPanel`). The current state is
  * read on mount; one button flips it. `match` reads the flag per room join, so the switch
  * lands the next time they join a room, not in the instance they are standing in.
  */
@@ -5631,6 +7345,12 @@ const MAX_TOKEN_DROP = 1_000
 
 /** The role drop's own, higher cap — a mirror of www's `MAX_ROLE_TOKEN_DROP`. */
 const MAX_ROLE_TOKEN_DROP = 10_000
+
+/**
+ * The most the one-player gift carries — a mirror of www's `DEVELOPER_MAX_TOKEN_GIFT`, the cap
+ * for the developers who are the only ones shown the form. Copy only; the server refuses more.
+ */
+const MAX_TOKEN_GIFT = 100_000
 
 /**
  * Developer-only: give every player online right now the same number of tokens, in a gift
@@ -6236,6 +7956,200 @@ function PasswordForm() {
 }
 
 /**
+ * Two-factor sign-in: a second step after the password, in the game and on this site. An
+ * authenticator app (scan the QR code, or type the secret, then confirm with a code) or a
+ * code emailed at each sign-in. Discord and the game's remembered devices (cached logins)
+ * don't ask for it: it guards the PASSWORD, which is why an account needs one first.
+ */
+function TwoFactorForm() {
+	const [status, setStatus] = useState<TwoFactorStatus | null>(null)
+	const [setup, setSetup] = useState<{ secret: string; uri: string } | null>(null)
+	const [password, setPassword] = useState('')
+	const [code, setCode] = useState('')
+	const load = useAction()
+	const act = useAction()
+
+	const { run: runLoad } = load
+	useEffect(() => {
+		void runLoad(async () => {
+			setStatus(await fetchTwoFactor())
+			return ''
+		})
+	}, [runLoad])
+	const clear = () => {
+		setPassword('')
+		setCode('')
+	}
+
+	const passwordField = (
+		<label>
+			Password
+			<input
+				type="password"
+				value={password}
+				autoComplete="current-password"
+				onChange={(e) => setPassword(e.target.value)}
+				required
+			/>
+		</label>
+	)
+	const codeField = (label: string) => (
+		<label>
+			{label}
+			<input
+				type="text"
+				inputMode="numeric"
+				pattern="[0-9 ]{6,7}"
+				value={code}
+				autoComplete="one-time-code"
+				onChange={(e) => setCode(e.target.value)}
+				required
+			/>
+		</label>
+	)
+	const feedback = (
+		<>
+			{act.error && <p className="error">{act.error}</p>}
+			{act.done && <p className="ok">{act.done}</p>}
+		</>
+	)
+
+	let body: React.ReactNode
+	if (status === null) {
+		body = load.error ? <p className="error">{load.error}</p> : <p className="muted">Loading…</p>
+	} else if (!status.hasPassword) {
+		body = (
+			<p className="muted">
+				Two-factor sign-in protects your password, and this account has none yet. Set one under
+				Password first.
+			</p>
+		)
+	} else if (status.method !== 'none') {
+		body = (
+			<form
+				onSubmit={(e) => {
+					e.preventDefault()
+					void act.run(async () => {
+						await disableTwoFactor(password, code.trim())
+						clear()
+						setStatus({ ...status, method: 'none', totpPending: false })
+						return 'Two-factor sign-in is off.'
+					})
+				}}
+			>
+				<p>
+					<strong>On</strong> —{' '}
+					{status.method === 'totp'
+						? 'signing in with your password also asks for a code from your authenticator app.'
+						: 'signing in with your password also asks for a code emailed to you.'}
+				</p>
+				{passwordField}
+				{status.method === 'totp' && codeField('Current code from the app')}
+				{feedback}
+				<button type="submit" disabled={act.pending}>
+					{act.pending ? 'Turning off…' : 'Turn off'}
+				</button>
+			</form>
+		)
+	} else if (setup !== null) {
+		const qr = `data:image/svg+xml;utf8,${encodeURIComponent(renderSVG(setup.uri, { border: 2 }))}`
+		body = (
+			<form
+				onSubmit={(e) => {
+					e.preventDefault()
+					void act.run(async () => {
+						await confirmTotp(password, code.trim())
+						clear()
+						setSetup(null)
+						setStatus({ ...status, method: 'totp', totpPending: false })
+						return 'Authenticator sign-in is on.'
+					})
+				}}
+			>
+				<p className="muted">
+					Scan this with your authenticator app (Google Authenticator, Authy, 1Password…), or on
+					this device <a href={setup.uri}>open it in the app</a>.
+				</p>
+				<img
+					src={qr}
+					alt="QR code for your authenticator app"
+					width={192}
+					height={192}
+					className="totp-qr"
+				/>
+				<p className="muted">
+					Can't scan? Enter this key: <code>{setup.secret.replace(/(.{4})/g, '$1 ').trim()}</code>
+				</p>
+				{codeField('Code from the app')}
+				{passwordField}
+				{feedback}
+				<button type="submit" disabled={act.pending}>
+					{act.pending ? 'Confirming…' : 'Turn on'}
+				</button>
+				<button
+					type="button"
+					className="link"
+					onClick={() => {
+						setSetup(null)
+						clear()
+					}}
+				>
+					Cancel
+				</button>
+			</form>
+		)
+	} else {
+		body = (
+			<>
+				<p className="muted">Off. Choose a second step for signing in with your password:</p>
+				<form
+					onSubmit={(e) => {
+						e.preventDefault()
+						void act.run(async () => {
+							setSetup(await beginTotp())
+							clear()
+							return ''
+						})
+					}}
+				>
+					<button type="submit" disabled={act.pending}>
+						Use an authenticator app
+					</button>
+				</form>
+				<form
+					onSubmit={(e) => {
+						e.preventDefault()
+						void act.run(async () => {
+							await enableEmailTwoFactor(password)
+							clear()
+							setStatus({ ...status, method: 'email' })
+							return 'Emailed sign-in codes are on.'
+						})
+					}}
+				>
+					<p className="muted">
+						Or get a code by email each time you sign in
+						{status.hasEmail ? '.' : ' — add an email address under Email first.'}
+					</p>
+					{status.hasEmail && passwordField}
+					{feedback}
+					<button type="submit" disabled={act.pending || !status.hasEmail}>
+						Use emailed codes
+					</button>
+				</form>
+			</>
+		)
+	}
+
+	return (
+		<section className="card">
+			<h2>Two-factor sign-in</h2>
+			{body}
+		</section>
+	)
+}
+
+/**
  * The way out. The button MARKS the account (`/api/account/delete`) rather than deleting
  * it, and the panel says so plainly: the account keeps working, and signing in again is
  * what reverses the request. The player types their username to confirm — a password
@@ -6274,6 +8188,10 @@ function DeleteAccountForm({
 			<p className="muted">
 				This marks your account for deletion. Your rooms, photos and inventory are not removed right
 				away, and you can change your mind by signing in again before they are.
+			</p>
+			<p className="error">
+				You will be unable to recover this account with Steam, Meta, or Discord. Set an email or a
+				password if you think you might have second thoughts!
 			</p>
 			<form
 				onSubmit={(e) => {

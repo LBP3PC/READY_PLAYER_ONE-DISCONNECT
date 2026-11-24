@@ -4,6 +4,7 @@ import { useWorkersLogger } from 'workers-tagged-logger'
 
 import {
 	intVar,
+	logger,
 	SNIFFED_IMAGE_FORMATS,
 	sniffImage,
 	withCleanSpec,
@@ -17,11 +18,20 @@ import {
 	AUTHED,
 	ErrorResponse,
 	json,
+	jsonBody,
 	text,
 	UNAUTHORIZED_RESPONSE,
 	UPLOAD_REQUEST_BODY,
 	UploadResponse,
+	VideoUploadRequest,
+	VideoUploadResponse,
 } from './openapi'
+import {
+	planVideoUpload,
+	presignVideoUpload,
+	r2UploadConfig,
+	VIDEO_UPLOAD_TTL_SECONDS,
+} from './video-upload'
 
 import type { App } from './context'
 
@@ -66,13 +76,20 @@ function subfolderForFileType(fileType: string): string | undefined {
 }
 
 /**
- * The file extension an upload of a given type keeps. Invention data blobs are
- * named `<name>.inv` — the client expects the extension on the `BlobName` it later
- * gets back from the api worker, so it has to be part of the stored key too, or the
- * blob wouldn't be there to download. Other types are stored under a bare name.
+ * The file extension an upload of a given type keeps, on both the stored key and the
+ * returned name. An Invention needs `.inv`: the client expects it on the `BlobName` it
+ * later gets back from the api worker, so the key has to carry it too, or the blob
+ * wouldn't be there to download. A RoomSave (`.room`), Holotar (`.htr`) and RoomMetadata
+ * (`.meta`) get one so a downloaded blob says what it is: the key's last segment is the
+ * filename a browser saves it under. The client only stores the name it is handed and
+ * fetches it back from the matching cdn path, so the extension needs nothing else. Keys stored before this
+ * have no extension and still resolve as they are. Other types keep a bare name.
  */
 const UPLOAD_EXTENSION: Record<number, string> = {
+	1: '.room',
+	2: '.htr',
 	5: '.inv',
+	6: '.meta',
 }
 
 /**
@@ -295,6 +312,60 @@ const app = new Hono<App>()
 			return c.json(uploaded)
 		}
 	)
+	// A presigned PUT for a developer video: the browser uploads to the CDN bucket directly (the
+	// file never crosses a Worker) and `cdn` serves it at /video/<name>. Developer-only because
+	// the object is public the moment it lands.
+	.post(
+		'/upload/video',
+		describeRoute({
+			tags: ['Upload'],
+			summary: 'Get a presigned upload for a developer video',
+			security: AUTHED,
+			description: [
+				'Developer-only. Takes `{ filename }` and returns a short-lived presigned `PUT` URL for',
+				'the CDN R2 bucket, the `key` it lands under (`video/<name>-<id>.<ext>`, served by the',
+				'`cdn` worker at `/video/<name>`) and the `Content-Type` the `PUT` must send. The file',
+				'itself goes browser → R2, never through this worker. `.mp4`, `.m4v`, `.webm` and `.mov`',
+				'are accepted. 503 until the operator configures the R2 credentials.',
+			].join(' '),
+			requestBody: jsonBody(VideoUploadRequest, 'The name of the file about to be uploaded'),
+			responses: {
+				200: json(VideoUploadResponse, 'The presigned upload'),
+				400: json(ErrorResponse, 'A filename that is not an accepted video type'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: json(ErrorResponse, 'A valid token without the `developer` role'),
+				503: json(ErrorResponse, 'The R2 credentials are not configured'),
+			},
+		}),
+		async (c) => {
+			const secret = await c.env.JWT_SECRET.get()
+			const id = await validateAndGetAccountId(c.req.raw, secret)
+			if (id === null) return c.body(null, 401)
+			const roles = await validateAndGetRoles(c.req.raw, secret)
+			if (!roles?.includes('developer')) return c.json({ error: 'Forbidden' }, 403)
+
+			const body = (await c.req.json().catch(() => ({}))) as { filename?: unknown }
+			const filename = typeof body.filename === 'string' ? body.filename.trim() : ''
+			const plan = planVideoUpload(filename)
+			if (plan === null) {
+				return c.json({ error: 'Choose an .mp4, .m4v, .webm or .mov video' }, 400)
+			}
+			const config = await r2UploadConfig(c.env)
+			if (config === null) {
+				return c.json({ error: 'Video uploads are not set up on this server' }, 503)
+			}
+
+			const uploadUrl = await presignVideoUpload(config, plan)
+			// No audit table here (storage has no database), so the log line is the record.
+			logger.info('developer issued a video upload url', { accountId: id, key: plan.key })
+			return c.json({
+				uploadUrl,
+				key: plan.key,
+				contentType: plan.contentType,
+				expiresIn: VIDEO_UPLOAD_TTL_SECONDS,
+			})
+		}
+	)
 	.post(
 		'/upload',
 		describeRoute({
@@ -305,8 +376,10 @@ const app = new Hono<App>()
 				'`<type-subfolder>/<upload-date>/<random-name>` and returns the',
 				'`<upload-date>/<random-name>` part the client references it by (the same name the',
 				'`cdn` worker serves back). The subfolder comes from `FileType`; RoomSave (1) lands',
-				'under `room/` so the cdn worker’s `GET /room/:dataBlob` finds it, and an Invention',
-				'(5) keeps a `.inv` extension on both the key and the returned name. An Image (3) is',
+				'under `room/` so the cdn worker’s `GET /room/:dataBlob` finds it. RoomSave (1), Holotar',
+				'(2), Invention (5) and RoomMetadata (6) carry an extension (`.room`, `.htr`, `.inv`,',
+				'`.meta`) on',
+				'both the key and the returned name. An Image (3) is',
 				'identified by its bytes — it must be a PNG, JPEG, GIF, WebP or BMP, and is stored under',
 				'that content-type rather than the part’s claimed one — because the `img` worker serves',
 				'it back under the stored type; anything else is refused with a 400. Auth-gated —',

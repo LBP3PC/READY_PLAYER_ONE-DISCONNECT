@@ -16,8 +16,9 @@ import {
 	getAccountByEmail,
 	getAccountByUsername,
 	getAccountsByIds,
+	isUniqueViolation,
 	pendingEmailCode,
-	renameDormRoom,
+	renameAutoNamedDorms,
 	SEARCH_LIMIT,
 	searchAccounts,
 	updateAccount,
@@ -224,6 +225,17 @@ async function bulkAccounts(c: Context<App>) {
 }
 
 /**
+ * Exact, case-insensitive username lookup (a leading `@` is ignored) answering the public
+ * account DTO, or 404.
+ */
+async function accountByUsername(c: Context<App>, raw: string) {
+	const name = raw.trim().replace(/^@/, '')
+	const account = name === '' ? null : await getAccountByUsername(c.env.DB, name)
+	if (!account) return c.json({ error: `There's no player called @${name}.` }, 404)
+	return c.json(toAccountDto(account))
+}
+
+/**
  * Project a stored account into the public account DTO — the client's camelCase
  * shape, excluding private fields like `email` (surfaced only by /account/me).
  */
@@ -388,15 +400,6 @@ async function pendingEmailChange(
 	return { pending: null, sentTo: null }
 }
 
-/**
- * Whether a D1 error is the `idx_account_email_lower` UNIQUE index refusing a second holder
- * of an address — two saves racing past the lookup. D1 surfaces SQLite's message verbatim.
- */
-function isUniqueEmailViolation(err: unknown): boolean {
-	const message = err instanceof Error ? err.message : String(err)
-	return message.includes('UNIQUE constraint failed') && message.includes('email_lower')
-}
-
 /** Bearer-JWT security requirement, for the auth-gated routes. */
 const AUTHED = [{ bearerAuth: [] }]
 
@@ -541,12 +544,32 @@ const app = new Hono<App>()
 				404: { description: 'No account has that username' },
 			},
 		}),
-		async (c) => {
-			const name = c.req.param('name').trim().replace(/^@/, '')
-			const account = name === '' ? null : await getAccountByUsername(c.env.DB, name)
-			if (!account) return c.json({ error: `There's no player called @${name}.` }, 404)
-			return c.json(toAccountDto(account))
-		}
+		(c) => accountByUsername(c, c.req.param('name'))
+	)
+	// The same exact lookup with the name as `?username=` — the raw DTO, not the
+	// one-element array `/account/bulk` answers.
+	.get(
+		'/account',
+		describeRoute({
+			tags: ['Lookup'],
+			summary: 'A single public account, by exact username (query form)',
+			description:
+				'Same as `/account/username/:name`, with the name as `?username=`. 404 when no account has the name.',
+			parameters: [
+				{
+					name: 'username',
+					in: 'query',
+					required: true,
+					description: 'The username, exactly (case-insensitive)',
+					schema: { type: 'string' },
+				},
+			],
+			responses: {
+				200: json(AccountDto, 'The public account'),
+				404: { description: 'No account has that username' },
+			},
+		}),
+		(c) => accountByUsername(c, c.req.query('username') ?? '')
 	)
 
 	// ---- Bulk / single lookup ------------------------------------------------
@@ -893,13 +916,23 @@ const app = new Hono<App>()
 				return usernameResult(c, 'You have no username changes remaining.')
 			}
 
-			const updated = await updateAccount(c.env.DB, id, {
-				username,
-				availableUsernameChanges: remaining - 1,
-			})
-			// Le dortoir porte le pseudo du propriétaire dans son nom : il suit le changement,
-			// sinon il reste à l'ancien pseudo pour toujours.
-			await renameDormRoom(c.env.DB, id, username)
+			// The unique index is the backstop: two players claiming the same name at once both
+			// pass the lookup above, and the second write is refused here.
+			let updated: Awaited<ReturnType<typeof updateAccount>>
+			try {
+				updated = await updateAccount(c.env.DB, id, {
+					username,
+					availableUsernameChanges: remaining - 1,
+				})
+			} catch (err) {
+				if (isUniqueViolation(err, 'username_lower')) {
+					return usernameResult(c, 'That username is already taken.')
+				}
+				throw err
+			}
+			// The dorm is named after its owner (`@<username>'s Dorm`); it follows the new name.
+			await renameAutoNamedDorms(c.env.DB, id, updated.username)
+
 			await pushAccountUpdate(c, updated)
 			return usernameResult(c, '', toAccountDto(updated))
 		}
@@ -1103,7 +1136,7 @@ const app = new Hono<App>()
 			try {
 				await updateAccount(c.env.DB, id, { email })
 			} catch (err) {
-				if (isUniqueEmailViolation(err)) return c.json(taken, 400)
+				if (isUniqueViolation(err, 'email_lower')) return c.json(taken, 400)
 				throw err
 			}
 			logger.info('email changed', { accountId: id })

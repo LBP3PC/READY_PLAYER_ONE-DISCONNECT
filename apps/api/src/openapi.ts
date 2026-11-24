@@ -117,6 +117,14 @@ export const SuccessErrorEnvelope = z.object({
 	error: z.string().describe('Empty string when the call succeeded'),
 })
 
+/**
+ * `POST /api/PlayerReporting/v3/create`'s success: the envelope plus the stored report row,
+ * which the client ignores and the website's moderation panel opens the ban dialog on.
+ */
+export const CreateReportResponse = SuccessErrorEnvelope.extend({
+	value: z.looseObject({ id: z.number() }).describe('The stored report row'),
+})
+
 // ---- Config ----------------------------------------------------------------
 
 /** `GET /api/config/v1/amplitude` — the client's analytics keys (blank; RudderStack and StatSig off). */
@@ -374,7 +382,7 @@ export const SetSelectedCheerRequest = z.object({
 	CheerCategory: z
 		.string()
 		.describe(
-			'The category to pin: 0 General, 10 Helpful, 20 Sportmanship, 30 GreatHost, 40 Creative; -1 unpins'
+			'The category to pin: 0 General, 10 Helpful, 20 Sportmanship, 30 GreatHost, 40 Creative; 9000 employee (developer only); -1 unpins'
 		),
 })
 
@@ -524,6 +532,11 @@ export const InventionVersionDto = z.object({
 		.boolean()
 		.optional()
 		.describe('Set from `v9/save` on — absent on a version saved through `v6/save`'),
+	ReferencedInventions: z.array(z.int()).optional(),
+	ReferencedUnityAssetIds: z
+		.array(z.string())
+		.optional()
+		.describe('Studio bundle ids to resolve before spawning the invention'),
 })
 
 /** A tag on an invention. `Type` 0 = custom (creator-submitted), 2 = auto-derived. */
@@ -1759,10 +1772,17 @@ export const ModifyImageAccessibilityRequest = z.object({
 	Accessibility: z.int().describe('0 private, 1 public'),
 })
 
+/** Longest photo caption the game client's caption field accepts; the server holds the same line. */
+export const MAX_IMAGE_DESCRIPTION_LENGTH = 280
+
 /** `POST /api/images/v1/modifydescription` JSON body. */
 export const ModifyImageDescriptionRequest = z.object({
 	ImageName: z.string(),
-	Description: z.string().nullable().describe('The new caption; null or empty clears it'),
+	Description: z
+		.string()
+		.max(MAX_IMAGE_DESCRIPTION_LENGTH)
+		.nullable()
+		.describe('The new caption; null or empty clears it'),
 })
 
 /**

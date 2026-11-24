@@ -9,12 +9,15 @@ import { exports } from 'cloudflare:workers'
 import { beforeAll, describe, expect, test } from 'vitest'
 
 import {
+	ACCOUNT_IP_SCHEMA_DDL,
+	AUDIT_LOG_SCHEMA_DDL,
 	countPlayersInInstance,
 	createRoomInstance,
 	EMPTY_INSTANCE_GRACE_SECONDS,
 	GAME_VERSION,
 	getPresence,
 	getRoomInstance,
+	getStoredRoomInstance,
 	modifySubRoom,
 	PRESENCE_SCHEMA_DDL,
 	recordRoomVisit,
@@ -138,6 +141,15 @@ const TEST_ROOMS = [
 		],
 	},
 	{
+		// Public, 10 seats, used only by the popularity test — so its instance counts are
+		// exactly what that test makes them.
+		RoomId: 66,
+		Name: 'PopularityRoom',
+		IsDorm: false,
+		Accessibility: 1,
+		SubRooms: [{ SubRoomId: 66, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 10 }],
+	},
+	{
 		// One subroom that lets players join a game already under way (like Run The Block's
 		// `TheBlock`) and one that doesn't — in-progress reuse is decided per subroom.
 		RoomId: 88,
@@ -173,6 +185,8 @@ beforeAll(async () => {
 	for (const stmt of ROOM_INVITE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// Stats (owned by this worker) — the presence cron samples the online count into it.
 	for (const stmt of STAT_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// The audit log (owned by `api`) — the instance clear writes a row to it.
+	for (const stmt of AUDIT_LOG_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Accounts table (owned by the auth worker) — dorm creation reads the username
 	// to name the room. Seed the players the dorm tests authenticate as.
@@ -187,6 +201,9 @@ beforeAll(async () => {
 		insertAccount.bind(JSON.stringify({ accountId: 42, username: 'Tester' })),
 		insertAccount.bind(JSON.stringify({ accountId: 43, username: 'Roomie' })),
 	])
+	// Every address an account has been seen from (owned by auth) — the ban check every
+	// matchmake runs reads it beside the blob's two fields.
+	for (const stmt of ACCOUNT_IP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 
 	// Club tables (owned by the clubs worker) — matchmake/club reads the clubhouse
 	// room and the caller's membership from them.
@@ -337,10 +354,19 @@ function b64url(input: ArrayBuffer | string): string {
 // `version` mints the `rn.ver` claim auth stamps from the client's posted `ver`; left
 // off, the token carries none — which is what a token issued before the claim carried the
 // client's own build looks like to presence.
-async function bearer(sub = '42', version?: string): Promise<Record<string, string>> {
+async function bearer(
+	sub = '42',
+	version?: string,
+	roles?: string[]
+): Promise<Record<string, string>> {
 	const now = Math.floor(Date.now() / 1000)
 	const signingInput = `${b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${b64url(
-		JSON.stringify({ sub, exp: now + 3600, ...(version && { 'rn.ver': version }) })
+		JSON.stringify({
+			sub,
+			exp: now + 3600,
+			...(version && { 'rn.ver': version }),
+			...(roles && { role: roles }),
+		})
 	)}`
 	const key = await crypto.subtle.importKey(
 		'raw',
@@ -900,6 +926,41 @@ describe('public endpoints', () => {
 		// An unknown subroom falls back to the room's first (its default entrance).
 		const unknown = await matchmake('/matchmake/room/77/999', '93')
 		expect(unknown).toMatchObject({ subRoomId: 34, location: RECCENTER_SCENE })
+	})
+
+	test('default entry skips a private non-entry subroom while explicit travel still reaches it', async () => {
+		const saved = await env.DB.prepare(
+			'SELECT sub_room_id,data FROM subroom WHERE room_id=77'
+		).all<{ sub_room_id: number; data: string }>()
+		try {
+			await env.DB.prepare(
+				"UPDATE subroom SET data=json_set(data,'$.Accessibility',CASE WHEN sub_room_id=34 THEN 0 ELSE 1 END) WHERE room_id=77"
+			).run()
+			for (const [path, expected] of [
+				['/matchmake/v2/room/77/34', 34], // Explicit outside travel is preserved.
+				['/matchmake/v2/room/77', 35],
+				['/matchmake/room/77', 35],
+				['/matchmake/room/77/999', 35],
+				['/matchmake/room/77/34', 34],
+			] as const) {
+				const response = await exports.default.fetch(ORIGIN + path, {
+					method: 'POST',
+					headers: { ...(await bearer('94')), 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: 'JoinMode=0',
+				})
+				expect(response.status).toBe(200)
+				expect(await response.json()).toMatchObject(
+					path.includes('/v2/')
+						? { ErrorCode: 0, RoomInstance: { SubRoomId: expected } }
+						: { errorCode: 0, roomInstance: { subRoomId: expected } }
+				)
+			}
+		} finally {
+			for (const row of saved.results)
+				await env.DB.prepare('UPDATE subroom SET data=? WHERE sub_room_id=?')
+					.bind(row.data, row.sub_room_id)
+					.run()
+		}
 	})
 
 	test('the /matchmake/v2 routes take a JSON body and answer the PascalCase envelope', async () => {
@@ -1778,6 +1839,28 @@ describe('auth-gated endpoints', () => {
 		expect(claims['rn.env']).toBe('prod')
 	})
 
+	test('instances created at the same moment each get their own id', async () => {
+		// Two matchmakes that overlap used to read the same `MAX(id) + 1` and the slower
+		// insert failed the unique index, 500ing the matchmake.
+		const created = await Promise.all(
+			Array.from({ length: 8 }, (_, i) =>
+				createRoomInstance(env.DB, {
+					ownerAccountId: 962,
+					roomId: 2,
+					photonRoomId: `concurrent-instance-${i}`,
+					maxCapacity: 12,
+				})
+			)
+		)
+		const ids = created.map((instance) => instance.roomInstanceId)
+		expect(new Set(ids).size).toBe(ids.length)
+		for (const instance of created) {
+			// The id answered is the id stored, under the photon room it was created for.
+			const stored = await getRoomInstance(env.DB, instance.roomInstanceId)
+			expect(stored?.photonRoomId).toBe(instance.photonRoomId)
+		}
+	})
+
 	test('GET /player/connection-info falls back to ?roomInstanceId when presence has no room', async () => {
 		// Player 962 never matchmade, so there's no presence to read the room from; the
 		// param names the instance they're trying to connect to.
@@ -2095,7 +2178,7 @@ describe('auth-gated endpoints', () => {
 	test('re-matchmaking into your current room returns a different instance (id must change)', async () => {
 		// The client keys the room transition off a changing roomInstanceId; handing back
 		// the instance the player is already in hangs their join. RecCenter (cap 12) so
-		// the instance isn't full — the naive "reuse the oldest joinable" would otherwise
+		// the instance isn't full — the naive "reuse the busiest joinable" would otherwise
 		// return the same id the player already has.
 		const first = await matchmakeInto('2', '950')
 		const second = await matchmakeInto('2', '950')
@@ -2428,6 +2511,25 @@ describe('auth-gated endpoints', () => {
 			await exports.default.fetch(`${ORIGIN}/player?id=9710`)
 		).json()) as Array<{ appVersion: string }>
 		expect(player.appVersion).toBe('20250718.01')
+	})
+
+	// An offline player has no stored build, so the batch lookup shows them on the
+	// VIEWER's build (their token's `rn.ver`) rather than GAME_VERSION. An online
+	// player's own row still wins.
+	test('GET /player reports offline players on the caller’s build', async () => {
+		await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+			method: 'POST',
+			headers: await bearer('9713', '20250424.01'),
+		})
+		const players = (await (
+			await exports.default.fetch(`${ORIGIN}/player?id=9713&id=9714`, {
+				headers: await bearer('9715', '20250718.01'),
+			})
+		).json()) as Array<{ playerId: number; isOnline: boolean; appVersion: string }>
+		expect(players).toMatchObject([
+			{ playerId: 9713, isOnline: true, appVersion: '20250424.01' },
+			{ playerId: 9714, isOnline: false, appVersion: '20250718.01' },
+		])
 	})
 
 	// A player who quit and relaunched on a new build heartbeats with a NEW token against
@@ -3312,7 +3414,7 @@ describe('auth-gated endpoints', () => {
 
 	test('PUT /roominstance/:id/matchpolicy is set from inside, and Ignore stops matchmaking into it', async () => {
 		// Room 77 subroom 34 — public, 10 seats, nobody's — so whoever stands in an instance
-		// is the one who may set its policy, and matchmaking reuses the oldest open one.
+		// is the one who may set its policy, and matchmaking reuses the busiest open one.
 		const spawn = async (player: string): Promise<number> => {
 			const res = await exports.default.fetch(`${ORIGIN}/matchmake/room/77/34`, {
 				method: 'POST',
@@ -3363,7 +3465,7 @@ describe('auth-gated endpoints', () => {
 		// B's occupant cannot touch A's policy either.
 		expect((await setPolicy(a, '0', '4202')).status).toBe(403)
 
-		// Back to Default, A is the oldest open instance again and is reused.
+		// Back to Default, A ties B on one player each, and as the older it is reused.
 		expect((await setPolicy(a, '0', '4201')).status).toBe(200)
 		expect(await spawn('4203')).toBe(a)
 
@@ -3375,6 +3477,41 @@ describe('auth-gated endpoints', () => {
 		// than a third instance opened.
 		expect((await setPolicy(b, '2', '4202')).status).toBe(200)
 		expect(await spawn('4205')).toBe(a)
+	})
+
+	test('POST /matchmake/room puts a player in the busiest open instance, oldest breaking a tie', async () => {
+		const spawn = async (player: string): Promise<number> => {
+			const res = await exports.default.fetch(`${ORIGIN}/matchmake/room/66/66`, {
+				method: 'POST',
+				headers: await bearer(player),
+			})
+			return ((await res.json()) as { roomInstance: { roomInstanceId: number } }).roomInstance
+				.roomInstanceId
+		}
+		const setPolicy = async (instanceId: number, policy: string, player: string) =>
+			exports.default.fetch(`${ORIGIN}/roominstance/${instanceId}/matchpolicy`, {
+				method: 'PUT',
+				headers: {
+					...(await bearer(player)),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body: new URLSearchParams({ policy }).toString(),
+			})
+
+		// A (older) gets one player; hidden behind Ignore, B (newer) gets two.
+		const a = await spawn('4601')
+		expect((await setPolicy(a, '2', '4601')).status).toBe(200)
+		const b = await spawn('4602')
+		expect(b).toBeGreaterThan(a)
+		expect(await spawn('4603')).toBe(b)
+		expect((await setPolicy(a, '0', '4601')).status).toBe(200)
+
+		// Both open and Default: the newer but busier B wins over the older A.
+		expect(await spawn('4604')).toBe(b)
+		// Changing instance excludes the one you're in, so it lands in the next busiest.
+		expect(await spawn('4604')).toBe(a)
+		// Now A and B hold two each — the tie goes to the older, A.
+		expect(await spawn('4605')).toBe(a)
 	})
 
 	test('POST /matchmake/room reuses an in-progress instance only when the subroom supports join-in-progress', async () => {
@@ -3956,6 +4093,41 @@ describe('auth-gated endpoints', () => {
 		// Published rooms are untouched: Unlisted is reachable by whoever holds the id.
 		expect((await v1('/matchmake/room/7', '9880', '1')).roomInstance?.roomId).toBe(7)
 		expect((await v2('/matchmake/v2/room/2', '9880', 2)).RoomInstance?.RoomId).toBe(2)
+	})
+
+	test('POST /matchmake/v2/room/:roomId refuses a stranger an Unlisted player dorm', async () => {
+		// Dorms are stored Unlisted, so the published-room pass let anyone who opened a
+		// stranger's profile matchmake straight into their dorm.
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: 97_200,
+			Name: "@Owner's Dorm",
+			IsDorm: true,
+			Accessibility: 2,
+			CreatorAccountId: 9890,
+			Roles: [{ AccountId: 9890, Role: 255 }],
+			SubRooms: [{ SubRoomId: 97_200, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 4 }],
+		} as unknown as Record<string, unknown>)
+		const v2 = async (sub: string) =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/v2/room/97200/97200`, {
+					method: 'POST',
+					headers: { ...(await bearer(sub)), 'Content-Type': 'application/json' },
+					body: JSON.stringify({ JoinMode: 0 }),
+				})
+			).json()) as { ErrorCode: number; RoomInstance: { RoomId: number } | null }
+
+		expect(await v2('9891')).toMatchObject({ ErrorCode: 25, RoomInstance: null })
+		expect((await v2('9890')).RoomInstance?.RoomId).toBe(97_200)
+
+		// An invite into the dorm is the guest's key.
+		await env.DB.prepare(
+			`INSERT INTO room_invite (from_player_id, to_player_id, room_id, created_at)
+			 VALUES (9890, 9891, 97200, ?1)`
+		)
+			.bind(Math.floor(Date.now() / 1000))
+			.run()
+		expect((await v2('9891')).RoomInstance?.RoomId).toBe(97_200)
+		await env.DB.prepare('DELETE FROM room_invite WHERE to_player_id = 9891').run()
 	})
 
 	test('an unpublished room has ONE private instance, shared by everyone it admits', async () => {
@@ -4665,6 +4837,7 @@ describe('auth-gated endpoints', () => {
 			'POST /player/logout',
 			'POST /player/notifydisconnect',
 			'POST /player/verifylock',
+			'POST /room/{roomId}/instances/clear',
 			'POST /roominstance/{id}/markprivate',
 			'POST /roominstance/{id}/reportjoinresult',
 			'PUT /player/avoidjuniors',
@@ -5035,5 +5208,185 @@ describe('ban evasion at matchmake', () => {
 		} finally {
 			env.BAN_EVASION_MATCH = original
 		}
+	})
+})
+
+describe('POST /room/:roomId/instances/clear', () => {
+	const CLEAR_ROOM = 8_971_000
+	// Unpublished: a player holding no role on it isn't let back in.
+	const CLEAR_UNPUBLISHED = 8_972_000
+	const CLEAR_SUBROOM = 8_971_001
+	const BUILD = '20250718.01'
+
+	beforeAll(async () => {
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: CLEAR_ROOM,
+			Name: 'ClearMe',
+			IsDorm: false,
+			Accessibility: 1,
+			CreatorAccountId: 9700,
+			Roles: [
+				{ AccountId: 9701, Role: 30, LastChangedByAccountId: null, InvitedRole: 0 },
+				{ AccountId: 9702, Role: 20, LastChangedByAccountId: null, InvitedRole: 0 },
+			],
+			SubRooms: [{ SubRoomId: CLEAR_SUBROOM, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 8 }],
+		})
+		await seedRoomWithSubRooms(env.DB, {
+			RoomId: CLEAR_UNPUBLISHED,
+			Name: 'ClearUnpublished',
+			IsDorm: false,
+			Accessibility: 0,
+			CreatorAccountId: 9700,
+			SubRooms: [{ SubRoomId: 8_972_001, UnitySceneId: RECCENTER_SCENE, MaxPlayers: 8 }],
+		})
+	})
+
+	const clear = async (roomId: number, headers: Record<string, string> = {}) =>
+		exports.default.fetch(`${ORIGIN}/room/${roomId}/instances/clear`, { method: 'POST', headers })
+
+	/** Put a player in an instance, as their own matchmake would have. */
+	const placeIn = async (
+		accountId: number,
+		instance: { roomInstanceId: number; roomId: number; subRoomId: number; isPrivate: boolean }
+	) =>
+		setPresence(env.DB, {
+			accountId,
+			roomInstance: instance,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: BUILD,
+		})
+
+	test('is open to the room’s creator, co-owners and staff, and to the browser', async () => {
+		expect((await clear(CLEAR_ROOM)).status).toBe(401)
+		// A room moderator (20) and a stranger are refused; a non-staff caller gets a 404 for
+		// a room that doesn't exist.
+		expect((await clear(CLEAR_ROOM, await bearer('9702'))).status).toBe(403)
+		expect((await clear(CLEAR_ROOM, await bearer('9703'))).status).toBe(403)
+		expect((await clear(99_999, await bearer('9700'))).status).toBe(404)
+		// Staff may clear any id, even one with no room.
+		const staff = await clear(99_999, await bearer('9704', undefined, ['moderator']))
+		expect(staff.status).toBe(200)
+		expect(await staff.json()).toEqual({ roomId: 99_999, deleted: [], players: [] })
+		// The website calls it from the browser.
+		expect(staff.headers.get('Access-Control-Allow-Origin')).toBe('*')
+		const preflight = await exports.default.fetch(`${ORIGIN}/room/${CLEAR_ROOM}/instances/clear`, {
+			method: 'OPTIONS',
+			headers: {
+				Origin: 'https://www.example.com',
+				'Access-Control-Request-Method': 'POST',
+				'Access-Control-Request-Headers': 'authorization',
+			},
+		})
+		expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('*')
+		// The co-owner clears it too, and the audit row says which hat they wore.
+		expect((await clear(CLEAR_ROOM, await bearer('9701'))).status).toBe(200)
+		const audit = await env.DB.prepare(
+			"SELECT data FROM audit_log WHERE action = 'clear_room_instances' AND player_id = 9701"
+		).first<{ data: string }>()
+		expect(JSON.parse(audit!.data)).toMatchObject({ roomId: CLEAR_ROOM, via: 'manager' })
+	})
+
+	test('deletes the instances and re-matchmakes everyone who was in them', async () => {
+		const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+		await hub().fetch('http://do/all', { method: 'DELETE' })
+		const make = (photonRoomId: string, isPrivate: boolean) =>
+			createRoomInstance(env.DB, {
+				ownerAccountId: 9700,
+				roomId: CLEAR_ROOM,
+				subRoomId: CLEAR_SUBROOM,
+				photonRoomId,
+				isPrivate,
+				maxCapacity: 8,
+				gameVersion: '20250718',
+			})
+		const pub = await make('clear-public', false)
+		const priv = await make('clear-private', true)
+		await placeIn(9710, { ...pub, isPrivate: false })
+		await placeIn(9711, { ...pub, isPrivate: false })
+		await placeIn(9712, { ...priv, isPrivate: true })
+		await placeIn(9713, { ...priv, isPrivate: true })
+		// Somebody in another room stays put.
+		await placeIn(9714, { roomInstanceId: 1_234_567, roomId: 2, subRoomId: 2, isPrivate: false })
+
+		const res = await clear(CLEAR_ROOM, await bearer('9700'))
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as {
+			deleted: number[]
+			players: Array<{ playerId: number; roomInstanceId?: number; errorCode?: number }>
+		}
+		expect(body.deleted.toSorted((a, b) => a - b)).toEqual([
+			pub.roomInstanceId,
+			priv.roomInstanceId,
+		])
+		const landed = new Map(body.players.map((p) => [p.playerId, p.roomInstanceId]))
+		expect([...landed.keys()].toSorted((a, b) => a - b)).toEqual([9710, 9711, 9712, 9713])
+
+		// The public instance's players matchmade into one fresh public instance; the private
+		// one's stayed together in a fresh PRIVATE instance of their own.
+		const publicNew = landed.get(9710)!
+		const privateNew = landed.get(9712)!
+		expect(landed.get(9711)).toBe(publicNew)
+		expect(landed.get(9713)).toBe(privateNew)
+		expect(new Set([publicNew, privateNew, pub.roomInstanceId, priv.roomInstanceId]).size).toBe(4)
+		const storedPublic = await getStoredRoomInstance(env.DB, publicNew)
+		const storedPrivate = await getStoredRoomInstance(env.DB, privateNew)
+		expect(storedPublic).toMatchObject({ isPrivate: false, subRoomId: CLEAR_SUBROOM })
+		expect(storedPrivate).toMatchObject({ isPrivate: true, subRoomId: CLEAR_SUBROOM })
+		// On the players' own build, not the caller's (whose token names none).
+		expect(storedPublic!.gameVersion).toBe('20250718')
+		expect(storedPrivate!.gameVersion).toBe('20250718')
+
+		// Presence follows; the bystander's doesn't move.
+		const instanceOf = async (accountId: number) =>
+			(
+				await env.DB.prepare(
+					"SELECT json_extract(data, '$.roomInstance.roomInstanceId') AS id FROM presence WHERE account_id = ?1"
+				)
+					.bind(accountId)
+					.first<{ id: number }>()
+			)?.id
+		expect(await instanceOf(9710)).toBe(publicNew)
+		expect(await instanceOf(9713)).toBe(privateNew)
+		expect(await instanceOf(9714)).toBe(1_234_567)
+
+		// Each player is told where THEY are, with the join coordinates intact.
+		const frames = await (
+			await hub().fetch('http://do/all')
+		).json<
+			Array<{
+				playerIds: number[]
+				notificationType: string
+				data: { playerId: number; roomInstance: { roomInstanceId: number; photonRoomId: string } }
+			}>
+		>()
+		const self = frames.filter(
+			(f) =>
+				f.notificationType === 'PresenceUpdate' &&
+				f.playerIds.length === 1 &&
+				f.playerIds[0] === f.data.playerId
+		)
+		expect(self.map((f) => f.data.playerId).toSorted((a, b) => a - b)).toEqual([
+			9710, 9711, 9712, 9713,
+		])
+		for (const f of self) {
+			expect(f.data.roomInstance.roomInstanceId).toBe(landed.get(f.data.playerId))
+			expect(f.data.roomInstance.photonRoomId).not.toBe('')
+		}
+	})
+
+	test('leaves a player the matchmake refuses where they were, and says why', async () => {
+		const stuck = await createRoomInstance(env.DB, {
+			ownerAccountId: 9720,
+			roomId: CLEAR_UNPUBLISHED,
+			photonRoomId: 'clear-unpublished',
+			gameVersion: '20250718',
+		})
+		await placeIn(9720, { ...stuck, isPrivate: false })
+		const res = await clear(CLEAR_UNPUBLISHED, await bearer('9799', undefined, ['developer']))
+		const body = (await res.json()) as { players: Array<{ playerId: number; errorCode?: number }> }
+		expect(body.players).toEqual([{ playerId: 9720, errorCode: 25 }])
 	})
 })

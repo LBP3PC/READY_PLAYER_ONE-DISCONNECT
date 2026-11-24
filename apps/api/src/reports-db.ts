@@ -237,6 +237,29 @@ export async function getReportsAgainst(db: D1Database, playerId: number): Promi
 }
 
 /**
+ * The distinct players who have reported this one, most recent report first — who `www`
+ * thanks when a ban lands on the reported player. Capped because the caller writes a
+ * message per reporter inside one request.
+ */
+export async function getReportersOf(
+	db: D1Database,
+	playerId: number,
+	limit: number
+): Promise<number[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT reporter_player_id AS id FROM report
+			 WHERE reported_player_id = ?1
+			 GROUP BY reporter_player_id
+			 ORDER BY MAX(id) DESC
+			 LIMIT ?2`
+		)
+		.bind(playerId, limit)
+		.all<{ id: number }>()
+	return results.map((r) => r.id)
+}
+
+/**
  * The ban currently in force against a player, or null when they aren't banned.
  *
  * "In force" is narrower than `banned = 1`: a row whose `ban_expires` has passed is a
@@ -439,6 +462,27 @@ export async function searchReports(
 /** One report by id, or null. The detail behind a search row. */
 export async function getReportById(db: D1Database, reportId: number): Promise<ReportRow | null> {
 	return db.prepare('SELECT * FROM report WHERE id = ?1').bind(reportId).first<ReportRow>()
+}
+
+/**
+ * Delete one report, answering the row as it was, or null when there was none.
+ *
+ * Refuses (returns the row untouched, `deleted: false`) while a ban sits on it: the ban
+ * lives ON the report, so deleting the row would lift the ban with nothing to say it had
+ * ever been handed down. Lift it first. Run as one guarded statement so a ban applied
+ * between a read and the delete can't be lost.
+ */
+export async function deleteReport(
+	db: D1Database,
+	reportId: number
+): Promise<{ report: ReportRow; deleted: boolean } | null> {
+	const deleted = await db
+		.prepare('DELETE FROM report WHERE id = ?1 AND banned = 0 RETURNING *')
+		.bind(reportId)
+		.first<ReportRow>()
+	if (deleted !== null) return { report: deleted, deleted: true }
+	const existing = await getReportById(db, reportId)
+	return existing === null ? null : { report: existing, deleted: false }
 }
 
 /** A player who has collected reports, as the staff panel's triage list shows them. */

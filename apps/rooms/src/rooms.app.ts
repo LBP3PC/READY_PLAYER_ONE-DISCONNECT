@@ -36,17 +36,21 @@ import {
 	getPlayerData,
 	getPlayerDormRoom,
 	getPlayerIdsInRoom,
+	getPlayerRoomBoostCounts,
 	getPresence,
 	getPublicRoomsByCreator,
 	getPublicVisitedRooms,
 	getRecommendedRooms,
 	getRoomBanHistory,
 	getRoomBans,
+	getRoomBoostCount,
 	getRoomById,
 	getRoomByName,
 	getRoomExperience,
 	getRoomsByCreator,
 	getRoomsByIds,
+	getRoomsWithLapsedBoosts,
+	getShowcasedRooms,
 	getSimilarRooms,
 	getStudioUnityAsset,
 	getSubRoomPermissions,
@@ -70,6 +74,7 @@ import {
 	removeCheer,
 	removeFavorite,
 	removeRoomRole,
+	requestSubRoomSaveModeration,
 	Role,
 	roomNameRejection,
 	roomProgression,
@@ -105,6 +110,7 @@ import {
 	isStaff as hasStaffRole,
 	validateAndGetAccountId,
 	validateAndGetBuild,
+	validateAndGetPlus,
 	validateAndGetRoles,
 } from '@repo/jwt'
 
@@ -166,6 +172,8 @@ import {
 	RoomBanHistoryEnvelope,
 	RoomBansRemovedEnvelope,
 	RoomBoostCount,
+	RoomBoostCounts,
+	RoomBoostCountsRequest,
 	RoomDto,
 	RoomEnvelope,
 	RoomExperience,
@@ -183,7 +191,6 @@ import {
 	SearchSuggestions,
 	ServiceStatus,
 	ShowcasedRooms,
-	VisitedRoomCount,
 	stringQuery,
 	SubRoomAccessibilityRequest,
 	SubRoomDataSaveDetailDto,
@@ -199,12 +206,16 @@ import {
 	UNAUTHORIZED_RESPONSE,
 	UnbanBulkRequest,
 	UnityAssetWithSourceDto,
+	VisitedRoomCount,
 	WarningRequest,
 } from './openapi'
 
 import type { Context } from 'hono'
 import type { Room, RoomBan, RoomBanRecord, RoomPermission } from '@repo/domain'
-import type { MessageReceivedPayload } from '../../notify/src/notification-payloads'
+import type {
+	MessageReceivedPayload,
+	RoomBoostCountUpdatedPayload,
+} from '../../notify/src/notification-payloads'
 import type { App, Env } from './context'
 
 /**
@@ -235,6 +246,9 @@ function firstId(idParam: string): number | undefined {
  */
 const MAX_BULK_ROOM_IDS = 100
 
+/** `POST /rooms/{id}/boosts/counts` reads at most this many account ids. */
+const MAX_BOOST_COUNT_IDS = 200
+
 /** The 400 an over-cap bulk lookup answers, in the bare-string style the other 400 uses. */
 function tooManyIds(c: Context<App>) {
 	return c.json(`At most ${MAX_BULK_ROOM_IDS} room ids may be looked up at once`, 400)
@@ -263,6 +277,12 @@ function allIds(idParam: string): number[] {
  * rooms are never touched — lowering the cap just stops new ones.
  */
 const DEFAULT_MAX_ROOMS_PER_ACCOUNT = 10
+
+/**
+ * The room cap for a Rec Room Plus subscriber (the token's `rn.plus` claim), when the
+ * `MAX_ROOMS_PER_ACCOUNT_PLUS` var is unset. 0 lifts the cap for subscribers only.
+ */
+const DEFAULT_MAX_ROOMS_PER_ACCOUNT_PLUS = 100
 
 /** Account ids granted the global (Role 0) maker pen — the reference server's
  * hardcoded moderator/dev accounts. */
@@ -337,38 +357,20 @@ function roleIn(room: Room, accountId: number): number {
  * reads each cell from the row at exactly that role, so every tier needs its rows whether
  * or not anything is stored there.
  */
-const PERMISSION_ROLES = [Role.None, Role.Host, Role.Moderator, Role.CoOwner, Role.Creator]
+const PERMISSION_ROLES = [
+	Role.None,
+	Role.Host,
+	Role.Moderator,
+	Role.Contributor,
+	Role.CoOwner,
+	Role.Creator,
+]
 
 /**
- * Room permissions + Photon token the client needs to spawn into a room. `RoomInstanceId`
- * is the caller's current instance from presence (null when they aren't in one).
- * `PhotonAccessToken` stays empty — the reference server signs it via `ClientSecurity`,
- * whose secret/algorithm we don't have; our Photon setup accepts an empty token.
- *
- * The table depends on who is asking, because two different screens read it:
- *
- * A MANAGER — the creator or a co-owner (`role` at or above {@link Role.CoOwner}, the same
- * set `canManageRoom` admits) — gets the WHOLE table, one row per (permission, role) for
- * every tier in {@link PERMISSION_ROLES}. The permissions screen (fed by
- * `PUT …/subrooms/{subRoomId}/permissions`) draws a cell per pair and reads each cell from
- * the row at exactly that role, so a stored entry is served at its own role with
- * `Override: true`, and every other cell carries the value that reaches that role with
- * `Override: false` — the entry stored at the highest lower role, else the default. A
- * cell with no row snaps back to the default the moment it is toggled (a Host grant served
- * only at Role 0 and the creator's own role, as this once did, did exactly that), and a
- * default served with `Override: true` can never be un-overridden, so the flags matter as
- * much as the values.
- *
- * Everyone else gets THEIR rows only: each permission's value for the role they hold — the
- * override stored at their own role, else the one stored at the highest lower role (a grant
- * to "everyone" reaches a host too), else the default — served at Role 0 AND, for a role
- * holder, again at their role, every row `Override: true`. The client has been seen applying
- * Role 0 rows to a visitor, and which rows it reads for a host or moderator is not known, so
- * both readings land on the same values. Pairs stored under a role they don't hold are not
- * theirs and are left out, so a visitor never sees — or gets — a co-owner's grants.
- *
- * Defaults: managers may build, nobody else may ({@link buildsByDefault}). The global maker
- * pen stays with the hardcoded dev accounts, whatever the room says.
+ * Send independent role settings. The native client inherits lower-role values when
+ * Override is false, so every served cell must be active, including role defaults.
+ * Override=false in a PUT still clears that exact stored pair; it is not a wire flag
+ * for defaults in this resolved table. No other role supplies a fallback value.
  */
 function photonAccessToken(
 	accountId: number,
@@ -383,24 +385,51 @@ function photonAccessToken(
 	)
 	const storedAt = (permission: string, at: number): RoomPermission | undefined =>
 		overrides.find((o) => o.Permission === permission && o.Role === at)
-	// The override that reaches a role from below it: the highest role under `at` with one.
-	const reachingFromBelow = (permission: string, at: number): RoomPermission | undefined =>
-		overrides
-			.filter((o) => o.Permission === permission && o.Role < at)
-			.reduce<RoomPermission | undefined>(
-				(best, o) => (best && best.Role > o.Role ? best : o),
-				undefined
-			)
-	// The value a role holds for a permission with nothing stored at that role; undefined
-	// for a creator-added pair nothing below the role names either.
-	const inherited = (permission: string, at: number): string | undefined => {
-		const below = reachingFromBelow(permission, at)
-		if (below) return below.Value
-		return isBuild(permission)
+	// Defaults for non-build boolean permissions on the 20260323.14 client. Build
+	// defaults retain this server's existing policy. Only names present in the table
+	// are emitted, so untouched native permissions continue using their native defaults.
+	const contributorDefaults = new Set([
+		'CAN_EDIT_CIRCUITS',
+		'CAN_TALK',
+		'CAN_SELF_REVIVE',
+		'CAN_END_GAMES_EARLY',
+		'CAN_MODIFY_ROOM_WIDE_ASSETS',
+	])
+	const managerDefaults = new Set([
+		'CAN_EDIT_ROOM_ROLES',
+		'CAN_SAVE_ROOM',
+		'CAN_PUBLISH_ROOM',
+		'CAN_RESTORE_ROOM',
+		'CAN_EDIT_MAIN_ROOM_SETTINGS',
+		'CAN_EDIT_ROOM_ECON_SETTINGS',
+		'CAN_CREATE_SUBROOMS',
+		'CAN_NAME_SUBROOMS',
+		'CAN_EDIT_SUBROOM_SETTINGS',
+		'CAN_RESET_CLOUD_VARIABLES',
+		'CAN_DELETE_CLOUD_VARIABLES',
+		'CAN_EDIT_ROOM_PROGRESSION',
+	])
+	const creatorDefaults = new Set([
+		'CAN_CLONE_ROOM',
+		'CAN_CLONE_SUBROOMS',
+		'CAN_MOVE_SUBROOMS',
+		'CAN_DELETE_SUBROOMS',
+	])
+	const typeOf = (permission: string): number =>
+		overrides.find((o) => o.Permission === permission)?.Type ?? 0
+	const defaultValue = (permission: string, at: number): string => {
+		if (typeOf(permission) === 1) return '0'
+		if (typeOf(permission) === 2) return '[]'
+		const allowed = isBuild(permission)
 			? buildsByDefault(permission, at)
-				? 'True'
-				: 'False'
-			: undefined
+			: contributorDefaults.has(permission)
+				? at >= Role.Contributor
+				: managerDefaults.has(permission)
+					? at >= Role.CoOwner
+					: creatorDefaults.has(permission)
+						? at === Role.Creator
+						: false
+		return allowed ? 'True' : 'False'
 	}
 	const row = (
 		Permission: string,
@@ -413,14 +442,16 @@ function photonAccessToken(
 	const permissions: RoomPermission[] = []
 	if (role >= Role.CoOwner) {
 		// A manager: the whole table, grouped by role.
-		for (const at of PERMISSION_ROLES) {
+		// Preserve stored tiers even if a newer client adds roles beyond this enum.
+		const tiers = [...new Set([...PERMISSION_ROLES, ...overrides.map((o) => o.Role)])].sort(
+			(a, b) => a - b
+		)
+		for (const at of tiers) {
 			for (const name of names) {
 				const own = storedAt(name, at)
-				if (own) permissions.push(row(name, at, own.Value, true, own.Type))
-				else {
-					const value = inherited(name, at)
-					if (value !== undefined) permissions.push(row(name, at, value, false))
-				}
+				permissions.push(
+					row(name, at, own?.Value ?? defaultValue(name, at), true, own?.Type ?? typeOf(name))
+				)
 			}
 		}
 		if (MAKER_PEN_ACCOUNT_IDS.has(accountId)) {
@@ -431,12 +462,12 @@ function photonAccessToken(
 		// Anyone else: their own values, at Role 0 and at their role.
 		const values = new Map<string, string>()
 		for (const name of names) {
-			const value = storedAt(name, role)?.Value ?? inherited(name, role)
+			const value = storedAt(name, role)?.Value ?? defaultValue(name, role)
 			if (value !== undefined) values.set(name, value)
 		}
 		if (MAKER_PEN_ACCOUNT_IDS.has(accountId)) values.set('CAN_USE_MAKER_PEN', 'True')
 		for (const at of role === Role.None ? [Role.None] : [Role.None, role]) {
-			for (const [name, value] of values) permissions.push(row(name, at, value, true))
+			for (const [name, value] of values) permissions.push(row(name, at, value, true, typeOf(name)))
 		}
 	}
 	return {
@@ -540,12 +571,64 @@ async function authedGameVersion(c: Context<App>): Promise<string | null> {
 const FEATURED_ROOMS_VERSIONS: ReadonlySet<string> = new Set(['20250718'])
 
 /**
+ * How many rooms the caller may create: `MAX_ROOMS_PER_ACCOUNT`, or for a Plus subscriber
+ * `MAX_ROOMS_PER_ACCOUNT_PLUS`. 0 means uncapped. Lifting the base cap (0) lifts it for
+ * subscribers too, and Plus never LOWERS a player's cap below the base one.
+ */
+async function maxRoomsFor(c: Context<App>): Promise<number> {
+	const base = intVar(c.env.MAX_ROOMS_PER_ACCOUNT, DEFAULT_MAX_ROOMS_PER_ACCOUNT)
+	if (base === 0) return 0
+	if (!(await validateAndGetPlus(c.req.raw, await c.env.JWT_SECRET.get()))) return base
+	const plus = intVar(c.env.MAX_ROOMS_PER_ACCOUNT_PLUS, DEFAULT_MAX_ROOMS_PER_ACCOUNT_PLUS)
+	return plus === 0 ? 0 : Math.max(base, plus)
+}
+
+/**
  * Whether the caller's token carries a staff role. Used alongside the per-room owner
  * check for actions staff may take in a room they don't own.
  */
 async function isStaff(c: Context<App>): Promise<boolean> {
 	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
 	return hasStaffRole(roles)
+}
+
+/** Whether the caller's token carries the `developer` role — narrower than {@link isStaff}. */
+async function isDeveloper(c: Context<App>): Promise<boolean> {
+	const roles = await validateAndGetRoles(c.req.raw, await c.env.JWT_SECRET.get())
+	return roles?.includes('developer') ?? false
+}
+
+/**
+ * Audit a staff edit to a room they don't manage — a moderation action, so it's logged like
+ * the takedown and the unpublish; an owner's own edit is not. Written after the fact and
+ * caught: a failed insert must not report the edit as refused.
+ */
+async function auditStaffRoomEdit(
+	c: Context<App>,
+	accountId: number,
+	action: string,
+	room: Room,
+	data: Record<string, unknown>
+): Promise<void> {
+	try {
+		await writeAuditLog(c.env.DB, {
+			playerId: accountId,
+			action,
+			data: {
+				roomId: room.RoomId,
+				name: room.Name,
+				creatorAccountId: room.CreatorAccountId,
+				...data,
+			},
+		})
+	} catch (err) {
+		logger.error('could not write an audit log row', {
+			action,
+			playerId: accountId,
+			roomId: room.RoomId,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
 }
 
 /**
@@ -694,9 +777,9 @@ const RESTRICTION_FIELDS: Record<string, string> = {
  * so a hub hiccup must not fail the request.
  */
 /**
- * The room's `MaxPlayerCalculationMode` enum: how its player cap is meant to be read.
- * `AllSubrooms` (0) and `OnlyEntrySubrooms` (1). A stored setting — nothing here derives
- * `MaxPlayers` from it.
+ * The room's `MaxPlayerCalculationMode` enum: how its player cap is read off its subrooms.
+ * `AllSubrooms` (0) and `OnlyEntrySubrooms` (1) — see {@link roomMaxPlayers}, which is
+ * where the served `MaxPlayers` is derived from it.
  */
 const MAX_PLAYER_CALCULATION_MODES: Readonly<Record<string, number>> = {
 	allsubrooms: 0,
@@ -721,12 +804,11 @@ function parseMaxPlayerCalculationMode(value: unknown): number | undefined {
 
 async function pushRoomUpdate(c: Context<App>, playerId: number, room: Room): Promise<void> {
 	try {
-		// The pushed room is the client's room, like any served one: pending invites are not
-		// part of its `Roles` (see `serveRoom`).
+		// The pushed room is the client's room, like any served one (see `serveRoom`).
 		await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
 			playerId,
 			NotificationType.SubscriptionUpdateRoom,
-			withConfirmedRoles(room)
+			serveRoom(room)
 		)
 	} catch (err) {
 		logger.error('failed to push RoomUpdate notification', {
@@ -984,6 +1066,9 @@ function toSaveResponse(save: Record<string, unknown>, target: number | null = n
 		subRoomDataSaveId: num(save.SubRoomDataSaveId),
 		subRoomId: num(save.SubRoomId),
 		unityAssetId: str(save.UnityAssetId),
+		referencedUnityAssetIds: Array.isArray(save.ReferencedUnityAssetIds)
+			? save.ReferencedUnityAssetIds
+			: [],
 		unityAsset: baked?.filename ?? null,
 		unityAssetHash: baked?.hash ?? null,
 		dataBlob: str(save.DataBlob),
@@ -1035,6 +1120,13 @@ function pickBakedBundle(
 
 /** Drop baked bundles whose `Target` is not the one the caller asked for. */
 function keepUnityAssetTarget(save: Record<string, unknown>, target: number) {
+	if (Array.isArray(save.ReferencedUnityAssets))
+		save.ReferencedUnityAssets = save.ReferencedUnityAssets.filter(
+			(item) =>
+				typeof item === 'object' &&
+				item !== null &&
+				(item.Target === undefined || item.Target === target)
+		)
 	if (!Array.isArray(save.UnitySubAssets)) return
 	save.UnitySubAssets = save.UnitySubAssets.filter((item) => {
 		if (typeof item !== 'object' || item === null) return false
@@ -1142,7 +1234,16 @@ function toSaveDetail(save: Record<string, unknown>, target: number | null) {
 			UnityAssetHash: str(row.Hash),
 		})),
 		ReferencedUnityAssets: Array.isArray(save.ReferencedUnityAssets)
-			? save.ReferencedUnityAssets
+			? save.ReferencedUnityAssets.filter(
+					(row) =>
+						typeof row === 'object' &&
+						row !== null &&
+						(row.Target === undefined || row.Target === (target ?? 0))
+				).map((row) => ({
+					UnityAssetId: row.UnityAssetId,
+					UnityAsset: row.Filename ?? row.UnityAsset,
+					UnityAssetHash: row.Hash ?? row.UnityAssetHash,
+				}))
 			: [],
 		UnityAsset: main?.filename ?? null,
 		UnityAssetHash: main?.hash ?? null,
@@ -1167,6 +1268,33 @@ function toSaveDetail(save: Record<string, unknown>, target: number | null) {
 }
 
 /**
+ * A room's player cap, as the game defines it from its subrooms under
+ * `MaxPlayerCalculationMode`:
+ *  - `AllSubrooms` (0, and anything unrecognised): the SMALLEST cap of all its subrooms
+ *  - `OnlyEntrySubrooms` (1): the smallest cap among its ENTRY subrooms — the public ones,
+ *    which is what `match` treats as a room's entrances; all of them when none is public
+ *
+ * A room served without its subrooms (or whose subrooms carry no cap) keeps its stored
+ * `MaxPlayers`, which is the only figure it has.
+ */
+function roomMaxPlayers(room: Room): unknown {
+	const subRooms = (Array.isArray(room.SubRooms) ? room.SubRooms : []) as Array<
+		Record<string, unknown>
+	>
+	const capped = subRooms.filter(
+		(s) => typeof s.MaxPlayers === 'number' && Number.isFinite(s.MaxPlayers)
+	)
+	const entry = capped.filter((s) => s.Accessibility === Accessibility.Public)
+	const counted =
+		room.MaxPlayerCalculationMode === MAX_PLAYER_CALCULATION_MODES.onlyentrysubrooms &&
+		entry.length > 0
+			? entry
+			: capped
+	if (counted.length === 0) return room.MaxPlayers
+	return Math.min(...counted.map((s) => s.MaxPlayers as number))
+}
+
+/**
  * A room as the client is shown it. The stored room is served whole EXCEPT for its pending
  * role invites: a `Roles` entry with `Role` 0 and an `InvitedRole` is an offer the player
  * has not answered, and served as-is it put the invited player on the room's member list
@@ -1175,10 +1303,20 @@ function toSaveDetail(save: Record<string, unknown>, target: number | null) {
  * for the accept to promote, which is why this is applied where the room leaves the worker
  * and never to a room about to be written back.
  *
+ * It also carries a fixed `PublishStateAvailability`: whether the client may republish the
+ * room, and how many update tokens it has. Nothing here limits republishing (see
+ * `/publishState/configs`), so every room says yes, with tokens to spare and a next-update
+ * time already passed. A fresh object
+ * per room, never a shared one a caller could mutate for every other room.
+ *
+ * `MaxPlayers` is DERIVED from the subrooms ({@link roomMaxPlayers}), never the stored
+ * field: that is set once when the room is made (a clone copies its source's) and nothing
+ * moves it when a subroom's cap changes, so it drifted on most rooms.
+ *
  * Every room this worker answers — alone, in a list, in the mutation envelope or pushed as
  * a `RoomUpdate` — goes through this (or {@link serveRooms}).
  */
-const serveRoom = (room: Room): Room => {
+const serveRoom = <T extends Room>(room: T): T => {
 	const served = withConfirmedRoles(room)
 	// The 2023 client reads RankingContext as an opaque STRING and enumerates it while
 	// mapping the room; every stored room carries `null` (the seed import and every
@@ -1187,7 +1325,15 @@ const serveRoom = (room: Room): Room => {
 	return {
 		...served,
 		RankingContext: typeof served.RankingContext === 'string' ? served.RankingContext : '',
-	}
+		MaxPlayers: roomMaxPlayers(room),
+		PublishStateAvailability: {
+			CanSaveAsBeta: true,
+			CanSaveAsUpdate: true,
+			AvailableUpdateTokenCount: 99,
+			// Fixed, in the past: the next update is already available.
+			NextAvailableUpdateDateTimeUtc: '2026-10-22T00:00:00Z',
+		},
+	} as T
 }
 
 /** {@link serveRoom} over a list. */
@@ -1479,7 +1625,7 @@ const app = new Hono<App>()
 				return c.json({ error: invalid ?? 'A room name is required.' }, 400)
 			const version = Number(body.ugcVersion ?? 1)
 			if (version !== 1 && version !== 2) return c.json({ error: 'Unsupported UGC version.' }, 400)
-			const maxRooms = intVar(c.env.MAX_ROOMS_PER_ACCOUNT, DEFAULT_MAX_ROOMS_PER_ACCOUNT)
+			const maxRooms = await maxRoomsFor(c)
 			if (maxRooms > 0 && (await countRoomsByCreator(c.env.DB, accountId)) >= maxRooms)
 				return c.json({ error: `You can only have ${maxRooms} rooms.` }, 403)
 			const room = await createStudioRoom(c.env.DB, name, accountId, version)
@@ -2171,26 +2317,33 @@ const app = new Hono<App>()
 	)
 
 	// A player's showcased rooms — the hand-picked rail the client draws on a profile,
-	// separate from `ownedby/{accountId}` (which is everything public they own). Stub →
-	// empty list: nothing stores a showcase yet, and an empty rail is what a player who
-	// has picked nothing looks like, where a 404 leaves the profile half-drawn. No auth,
-	// matching the profile list it sits beside — a showcase is public by definition.
+	// separate from `ownedby/{accountId}` (which is everything public they own). Stored as
+	// the player's `__Showcase_Rooms` list (`lists-db`), picked on www's account page; up to
+	// five, in their order. A bare array of room IDS (numbers), not rooms — the client resolves
+	// each id itself. Rooms that stopped being public since are dropped on read. A player who
+	// picked nothing gets `[]`, which the client draws as an empty rail. No auth: a profile is
+	// public.
 	.get(
 		'/showcase/:playerId{[0-9]+}',
 		describeRoute({
 			tags: ['Rooms'],
 			summary: 'A player’s showcased rooms',
 			description: [
-				'The rooms a player has showcased on their profile, as a bare array. Nothing stores a',
-				'showcase yet, so this is a stub serving an empty list — which the client reads as',
-				'“nothing showcased”, the same as a player who has picked none. Unlike',
-				'`ownedby/{accountId}`, which lists everything public the account owns, a showcase is',
-				'a chosen subset. No auth: a profile is public.',
+				'The rooms a player has showcased on their profile, in the order they picked them, as',
+				'a bare array of room ids (numbers) — not rooms, not paged and not enveloped. Picked on the website (at most',
+				'five); a room that is no longer public, or was deleted, is left out. Empty when the',
+				'player has picked none. Unlike `ownedby/{accountId}`, which lists everything public',
+				'the account owns, a showcase is a chosen subset. No auth: a profile is public.',
 			].join(' '),
 			parameters: [playerIdParam],
-			responses: { 200: json(ShowcasedRooms, 'An empty list') },
+			responses: { 200: json(ShowcasedRooms, 'The showcased rooms’ ids') },
 		}),
-		(c) => c.json([])
+		async (c) =>
+			c.json(
+				(await getShowcasedRooms(c.env.DB, Number.parseInt(c.req.param('playerId'), 10))).map(
+					(room) => room.RoomId
+				)
+			)
 	)
 
 	// Rooms the caller has favorited (from the interaction table). Auth-gated.
@@ -2317,23 +2470,88 @@ const app = new Hono<App>()
 		}
 	)
 
-	// How many boosts a player has put on a room. Boosts are not implemented — nothing
-	// grants or spends them, and the room DTO's `BoostCount` is a constant 0 for the same
-	// reason — so this is a stub that answers a bare integer 0 for any room and player,
-	// known or not, rather than leaving the client's request to 404.
+	// Room boosts (2026; see @repo/domain room-boosts-db). The client only READS boosts here:
+	// they are spent through econ's consume route. Every answer is bare (no envelope), and an
+	// unknown room or player is 0 rather than a 404 — a failed answer leaves the client's
+	// per-player count cache holding a faulted task.
+	//
+	// The room's active count: room cards and the room panel.
+	.get(
+		'/rooms/:roomId{[0-9]+}/boosts/count',
+		describeRoute({
+			tags: ['Interaction'],
+			summary: 'A room’s active boost count',
+			description: [
+				'The room’s active boost units — Room Boosts spent on it in the last 30 days — as a',
+				'bare integer. `0` for none, and for an unknown room. No auth.',
+			].join(' '),
+			parameters: [roomIdParam],
+			responses: { 200: json(RoomBoostCount, 'The active boost count') },
+		}),
+		async (c) =>
+			c.json(await getRoomBoostCount(c.env.DB, Number.parseInt(c.req.param('roomId'), 10)))
+	)
+
+	// One player's active count in a room: their "is boosting" badge.
 	.get(
 		'/rooms/:roomId{[0-9]+}/boosts/:playerId{[0-9]+}/count',
 		describeRoute({
 			tags: ['Interaction'],
-			summary: 'A player’s boost count on a room',
+			summary: 'A player’s active boost count on a room',
 			description: [
-				'Stub: boosts are not implemented, so this answers a bare `0` for every room and',
-				'player, whether or not either exists. No envelope — the body is the integer.',
+				'The units the player spent boosting the room in the last 30 days, as a bare',
+				'integer. `0` for none, and for an unknown room or player. No auth.',
 			].join(' '),
 			parameters: [roomIdParam, playerIdParam],
-			responses: { 200: json(RoomBoostCount, 'The boost count, always 0') },
+			responses: { 200: json(RoomBoostCount, 'The player’s active boost count') },
 		}),
-		(c) => c.json(0)
+		async (c) => {
+			const playerId = Number.parseInt(c.req.param('playerId'), 10)
+			const counts = await getPlayerRoomBoostCounts(
+				c.env.DB,
+				Number.parseInt(c.req.param('roomId'), 10),
+				[playerId]
+			)
+			return c.json(counts.get(playerId) ?? 0)
+		}
+	)
+
+	// Several players' counts at once: the client asks for everyone else in the room as it
+	// joins (`id` repeated in a FORM body, not the query string — the verb is POST).
+	.post(
+		'/rooms/:roomId{[0-9]+}/boosts/counts',
+		describeRoute({
+			tags: ['Interaction'],
+			summary: 'Several players’ active boost counts on a room',
+			description: [
+				'Form body with `id` repeated once per account (`id=12&id=205`; ids in the query',
+				'string are read too). Answers a bare object mapping each asked id, as a string key,',
+				`to its active boost units in the room, \`0\` included: \`{"12":3,"205":0}\`. Ids`,
+				`that are not integers are skipped, duplicates merged, and at most ${MAX_BOOST_COUNT_IDS}`,
+				'are read. No ids is `{}`; an unknown room maps every id to 0. No auth.',
+			].join(' '),
+			parameters: [roomIdParam],
+			requestBody: form(RoomBoostCountsRequest, 'The accounts to count'),
+			responses: { 200: json(RoomBoostCounts, 'Each account’s active boost count') },
+		}),
+		async (c) => {
+			const body = (await c.req.parseBody({ all: true }).catch(() => ({}))) as Record<
+				string,
+				unknown
+			>
+			const raw = [body.id, c.req.queries('id')].flat().filter((v) => typeof v === 'string')
+			const ids = [
+				...new Set(
+					raw.map((v) => Number(v.trim())).filter((n) => Number.isInteger(n) && n > 0)
+				),
+			].slice(0, MAX_BOOST_COUNT_IDS)
+			const counts = await getPlayerRoomBoostCounts(
+				c.env.DB,
+				Number.parseInt(c.req.param('roomId'), 10),
+				ids
+			)
+			return c.json(Object.fromEntries([...counts].map(([id, n]) => [String(id), n])))
+		}
 	)
 
 	// The current player's interaction state with a room (cheered/favorited/last
@@ -2480,7 +2698,7 @@ const app = new Hono<App>()
 				'Copies a room’s content (scene, subrooms, settings) into a new room owned by the',
 				'caller. Cloning is the only way to make a room, so the per-account room cap is',
 				'enforced here — it counts the rooms the account created, minus their auto-provisioned',
-				'dorm (`MAX_ROOMS_PER_ACCOUNT`; 0 lifts the cap). The clone keeps only the source’s',
+				'dorm (`MAX_ROOMS_PER_ACCOUNT`, or `MAX_ROOMS_PER_ACCOUNT_PLUS` for a Rec Room Plus subscriber; 0 lifts the cap). The clone keeps only the source’s',
 				'system tags (`Type` 1: `beta`, `limitsv2` — what the scene needs to run) and drops',
 				'every other tag, and starts with zeroed `Stats`, `IsRRO`/`IsDeveloperOwned`/`CloningAllowed` cleared, and PRIVATE accessibility — a new room is unpublished until its',
 				'owner sets its accessibility, so it never lands in the public feeds on creation.',
@@ -2515,7 +2733,7 @@ const app = new Hono<App>()
 			}
 			// Cloning is how a player makes a room, so the per-account cap belongs here.
 			// Checked after the cheap validations so a rejected name costs no extra D1 read.
-			const maxRooms = intVar(c.env.MAX_ROOMS_PER_ACCOUNT, DEFAULT_MAX_ROOMS_PER_ACCOUNT)
+			const maxRooms = await maxRoomsFor(c)
 			if (maxRooms > 0 && (await countRoomsByCreator(c.env.DB, accountId)) >= maxRooms) {
 				logger.info('room create rejected: per-account room limit', { accountId })
 				return roomEnvelope(c, null, `You can only have ${maxRooms} rooms.`)
@@ -2531,7 +2749,7 @@ const app = new Hono<App>()
 		}
 	)
 
-	// Update a room's description. Auth-gated (401) and owner-only. Business results
+	// Update a room's description. Auth-gated (401) and owner/co-owner-only. Business results
 	// use the `{ Success, Value, ErrorId, Error }` envelope at HTTP 200.
 	.put(
 		'/rooms/:roomId{[0-9]+}/description',
@@ -2539,8 +2757,8 @@ const app = new Hono<App>()
 			tags: ['Room settings'],
 			summary: 'Set a room’s description',
 			description: [
-				'Owner-only (the room’s `CreatorAccountId` — co-owners cannot). An unknown room or a',
-				'non-owner is HTTP 200 with `Success: false` and an `ErrorId`; only a missing token is',
+				'Owner or co-owner (`CreatorAccountId` or a Creator/CoOwner role). An unknown room or a',
+				'non-manager is HTTP 200 with `Success: false` and an `ErrorId`; only a missing token is',
 				'a real 401. An absent `description` field clears the description. Pushes a',
 				'`RoomUpdate` to the owner — this envelope carries no room, so the push is the only',
 				'thing that tells their client to redraw.',
@@ -2566,7 +2784,7 @@ const app = new Hono<App>()
 					Error: 'This room does not exist!',
 				})
 			}
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -2584,7 +2802,7 @@ const app = new Hono<App>()
 		}
 	)
 
-	// Rename a room. Auth-gated (401) and owner-only; the new name must be non-empty
+	// Rename a room. Auth-gated (401) and owner/co-owner-only; the new name must be non-empty
 	// and not already taken by another room. Business results use the
 	// `{ Success, Value, ErrorId, Error }` envelope at HTTP 200.
 	// NOTE: the ErrorId strings (besides Rooms.DoesntExist) are best guesses.
@@ -2594,7 +2812,7 @@ const app = new Hono<App>()
 			tags: ['Room settings'],
 			summary: 'Rename a room',
 			description: [
-				'Owner-only. The new name must be non-empty and not already taken by another room',
+				'Owner or co-owner. The new name must be non-empty and not already taken by another room',
 				'(names are compared case-insensitively). Rejections are HTTP 200 with',
 				'`Success: false`.',
 				'',
@@ -2622,7 +2840,7 @@ const app = new Hono<App>()
 					Error: 'This room does not exist!',
 				})
 			}
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -2777,7 +2995,8 @@ const app = new Hono<App>()
 			tags: ['Room settings'],
 			summary: 'Set a room’s image',
 			description: [
-				'Owner-only. `imageName` is a key from the storage upload, stored un-prefixed (the',
+				'Owner or staff (a `developer` / `moderator` token; audited). `imageName` is a key',
+				'from the storage upload, stored un-prefixed (the',
 				'`cdn` worker serves it back under `room/`). Pushes a `RoomUpdate` to the owner so',
 				'their client re-renders with the new image.',
 			].join(' '),
@@ -2802,7 +3021,9 @@ const app = new Hono<App>()
 					Error: 'This room does not exist!',
 				})
 			}
-			if (room.CreatorAccountId !== accountId) {
+			// Staff may set it too, from the website's edit page; that is audited below.
+			const isOwner = room.CreatorAccountId === accountId
+			if (!isOwner && !(await isStaff(c))) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -2820,14 +3041,22 @@ const app = new Hono<App>()
 				})
 			}
 			await setRoomImage(c.env.DB, roomId, imageName)
+			if (!isOwner) {
+				await auditStaffRoomEdit(c, accountId, 'room_image', room, {
+					from: room.ImageName,
+					to: imageName,
+				})
+			}
 			// Notify the owner so their client refreshes the room (RoomUpdate carries the
 			// updated room). The reference sends the post-update room, so merge the change.
-			await pushRoomUpdate(c, accountId, { ...room, ImageName: imageName })
+			if (typeof room.CreatorAccountId === 'number') {
+				await pushRoomUpdate(c, room.CreatorAccountId, { ...room, ImageName: imageName })
+			}
 			return roomResult(c, { Success: true })
 		}
 	)
 
-	// Delete a room. Auth-gated (401); the owner or staff (a developer or moderator) may delete.
+	// Delete a room. Auth-gated (401); the owner or a developer may delete — not a moderator.
 	// Removes the room record (and per-player interactions with it) and the room's
 	// image object from the shared CDN bucket. Images players *took* in the room are
 	// left alone — they live in the api/img world and outlast the room.
@@ -2837,7 +3066,7 @@ const app = new Hono<App>()
 			tags: ['Room settings'],
 			summary: 'Delete a room',
 			description: [
-				'Owner or staff (a `developer` / `moderator` token). Removes the room record, the per-player interactions with it, and the',
+				'Owner or a `developer` token (a `moderator` is refused). Removes the room record, the per-player interactions with it, and the',
 				'room’s image object from the shared CDN bucket. Photos players TOOK in the room are',
 				'left alone — those live in the api/img world and outlive the room.',
 			].join(' '),
@@ -2862,7 +3091,7 @@ const app = new Hono<App>()
 				})
 			}
 			const isOwner = room.CreatorAccountId === accountId
-			if (!isOwner && !(await isStaff(c))) {
+			if (!isOwner && !(await isDeveloper(c))) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -3153,12 +3382,8 @@ const app = new Hono<App>()
 		}
 	)
 
-	// Invite a player to a room role (`Roles[].InvitedRole`). Auth-gated (401) and gated to
-	// the room's OWNER alone (403 otherwise) — narrower than the role WRITE above, which a
-	// co-owner may also use. Body is the `role` form field. Records the pending offer on the
-	// target's role entry (adding one at `Role` 0 when they have none), pushes the
-	// `RoomCoOwnerInvited` message that raises the invite on their client, and answers a
-	// bare `{ success: true }` — the inviter's client re-renders nothing from it.
+	// Invite a player to a room role. Owners and co-owners may offer a role;
+	// it remains pending until the recipient accepts the durable invite message.
 	.put(
 		'/rooms/:roomId{[0-9]+}/roles/:accountId{[0-9]+}/invite',
 		describeRoute({
@@ -3170,10 +3395,8 @@ const app = new Hono<App>()
 				'accept, at which point the role proper is granted. Someone who already holds a role',
 				'keeps it while a higher one is pending.',
 				'',
-				'Gated to the room’s OWNER — its creator, or the holder of the Creator role. Narrower',
-				'than setting a role outright, which a co-owner may also do: otherwise a co-owner',
-				'could quietly grow the set of people who can change the room. A valid token from',
-				'anyone else is a 403.',
+				'Gated to the room creator or a holder of the Creator or CoOwner role, matching',
+				'the role management endpoint. A valid token from anyone else is a 403.',
 				'',
 				'The INVITED player gets a durable `MessageReceived` frame carrying a Message of type',
 				'62 (`RoomCoOwnerInvited`), naming the inviter, the room, and the offered role as its',
@@ -3208,9 +3431,8 @@ const app = new Hono<App>()
 			const roomId = Number.parseInt(c.req.param('roomId'), 10)
 			const targetAccountId = Number.parseInt(c.req.param('accountId'), 10)
 			const room = await getRoomById(c.env.DB, roomId)
-			// An unknown room and a room somebody else owns answer the same 403: the gate is
-			// the owner check, and there is no envelope here to carry a message in.
-			if (!room || !isRoomOwner(room, accountId)) return c.body(null, 403)
+			// Unknown rooms and callers without management rights both answer 403.
+			if (!room || !canManageRoom(room, accountId)) return c.body(null, 403)
 
 			const body = (await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>
 			const role = typeof body.role === 'string' ? Number.parseInt(body.role, 10) : Number.NaN
@@ -3904,8 +4126,8 @@ const app = new Hono<App>()
 	)
 
 	// Set a room's MaxPlayerCalculationMode (form body `maxPlayerCalculationMode`, the enum
-	// NAME). Auth-gated (401) and owner/co-owner-only. A stored setting only: it does not
-	// touch `MaxPlayers`. Answers the room in the PascalCase `{ Value, Success, Error,
+	// NAME). Auth-gated (401) and owner/co-owner-only. Nothing is recomputed on write: the
+	// served `MaxPlayers` is derived from it on every read (`roomMaxPlayers`). Answers the room in the PascalCase `{ Value, Success, Error,
 	// error_id }` envelope, like the subroom move — not the lowercase one its neighbours use.
 	.put(
 		'/rooms/:roomId{[0-9]+}/max_player_calculation_mode',
@@ -3915,8 +4137,9 @@ const app = new Hono<App>()
 			description: [
 				'Sets `MaxPlayerCalculationMode`: `AllSubrooms` (0) or `OnlyEntrySubrooms` (1). The',
 				'client sends the enum name (`maxPlayerCalculationMode=OnlyEntrySubrooms`); the',
-				'ordinal is accepted too, and anything else is rejected. It is a stored setting:',
-				'`MaxPlayers` is not recomputed from the subrooms here.',
+				'ordinal is accepted too, and anything else is rejected. Every served room derives',
+				'`MaxPlayers` from it: the smallest cap of all subrooms (0), or of the public entry',
+				'subrooms (1).',
 				'',
 				'Owner or co-owner only. Answers the updated room under `Value` in the PascalCase',
 				'`{ Value, Success, Error, error_id }` envelope — NOT the lowercase',
@@ -3951,7 +4174,7 @@ const app = new Hono<App>()
 				MaxPlayerCalculationMode: mode,
 			})
 			await pushRoomUpdate(c, accountId, updated)
-			return c.json({ Value: updated, Success: true, Error: null, error_id: null })
+			return c.json({ Value: serveRoom(updated), Success: true, Error: null, error_id: null })
 		}
 	)
 
@@ -4015,7 +4238,7 @@ const app = new Hono<App>()
 			const updated = await updateRoomFields(c.env.DB, roomId, room, patch)
 			await pushRoomUpdate(c, accountId, updated)
 			if (c.req.path.endsWith('/v2/restrictions'))
-				return c.json({ Success: true, Error: null, Value: updated })
+				return c.json({ Success: true, Error: null, Value: serveRoom(updated) })
 			return roomEnvelope(c, updated)
 		}
 	)
@@ -4467,6 +4690,40 @@ const app = new Hono<App>()
 		}
 	)
 
+	// 20260323.14 requests this before saving Studio content into an invention.
+	// Like publish_save, the client consumes the whole room from the result envelope.
+	.post(
+		'/rooms/:roomId{[0-9]+}/subrooms/:subRoomId{[0-9]+}/datasaves/:saveId{[0-9]+}/requestAutomatedModeration',
+		describeRoute({
+			tags: ['Subrooms'],
+			summary: 'Request review of a Studio subroom save',
+			description:
+				'Room managers may request review. This self-hosted server approves unreviewed or pending saves immediately, without an external scanner. Staff decisions are preserved and staged saves remain unpublished.',
+			security: AUTHED,
+			parameters: [roomIdParam, subRoomIdParam, saveIdParam],
+			responses: {
+				200: json(RoomEnvelope, 'The updated room'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: FORBIDDEN_RESPONSE,
+				404: { description: 'No such room, subroom, or save on that subroom' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedAccountId(c)
+			if (accountId === null) return unauthorized(c)
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			const subRoomId = Number.parseInt(c.req.param('subRoomId'), 10)
+			const saveId = Number.parseInt(c.req.param('saveId'), 10)
+			const room = await getRoomById(c.env.DB, roomId)
+			if (!room || !findSubRoom(room, subRoomId)) return c.notFound()
+			if (!canManageRoom(room, accountId)) return c.body(null, 403)
+			const updated = await requestSubRoomSaveModeration(c.env.DB, roomId, subRoomId, saveId)
+			if (!updated) return c.notFound()
+			await pushRoomUpdate(c, accountId, updated)
+			return roomEnvelope(c, updated)
+		}
+	)
+
 	// The authoring manifest on a save. Its JSON source filename is independent of
 	// the baked game bundles; a baked-only archive has no editable source to return.
 	.get(
@@ -4561,7 +4818,8 @@ const app = new Hono<App>()
 				'through the `storage` worker. Everything the body carries describes THAT revision',
 				'and lands on the save and its subroom — `Description` is the save comment, NOT the',
 				'room’s description (only `PUT /rooms/{roomId}/description` sets that). Nothing here',
-				'writes to the room. Editable by the room’s creator or a co-owner (403 otherwise); a',
+				'writes to the room. Editable by the room’s creator, a co-owner, or staff (audited;',
+				'403 otherwise); a',
 				'missing token is an EMPTY-body 401, unlike the other room writes.',
 				'',
 				'`AutoPublish: true` makes the save live immediately. Otherwise it is STAGED: it',
@@ -4597,9 +4855,11 @@ const app = new Hono<App>()
 			if (!room) {
 				return c.json({ success: false, error: 'This room does not exist!', value: null })
 			}
-			// A valid token but not the room's owner/co-owner → 403 (the auth gate above
-			// already returned 401 for a missing/invalid token).
-			if (!canManageRoom(room, accountId)) return c.body(null, 403)
+			// A valid token but neither the room's owner/co-owner nor staff → 403 (the auth
+			// gate above already returned 401 for a missing/invalid token). Staff restore a
+			// room's scene data from the website's edit page; that is audited below.
+			const isManager = canManageRoom(room, accountId)
+			if (!isManager && !(await isStaff(c))) return c.body(null, 403)
 
 			// The client uploads BOTH blobs to `storage` first and sends their keys here:
 			// `SubRoomData` is the scene blob (what the loader downloads, onto the subroom's
@@ -4609,6 +4869,7 @@ const app = new Hono<App>()
 				RoomData?: { Filename?: string; Hash?: string | null }
 				SubRoomData?: { Filename?: string; Hash?: string | null }
 				UnityAssetId?: string | null
+				ReferencedUnityAssetIds?: string[]
 				UnityAsset?: { Filename?: string; Hash?: string | null }
 				Description?: string
 				PersistenceVersion?: number
@@ -4625,6 +4886,9 @@ const app = new Hono<App>()
 				roomDataFilename: body.RoomData?.Filename,
 				roomDataHash: typeof body.RoomData?.Hash === 'string' ? body.RoomData.Hash : undefined,
 				unityAssetId: typeof body.UnityAssetId === 'string' ? body.UnityAssetId : undefined,
+				referencedUnityAssetIds: Array.isArray(body.ReferencedUnityAssetIds)
+					? body.ReferencedUnityAssetIds.filter((id): id is string => typeof id === 'string')
+					: undefined,
 				unitySource:
 					typeof body.UnityAsset?.Filename === 'string' && body.UnityAsset.Filename !== ''
 						? {
@@ -4639,14 +4903,30 @@ const app = new Hono<App>()
 				omVersion: typeof body.OMVersion === 'number' ? body.OMVersion : undefined,
 				ugcSubVersion: typeof body.UgcSubVersion === 'number' ? body.UgcSubVersion : undefined,
 				inventionUsage: typeof body.InventionUsage === 'string' ? body.InventionUsage : undefined,
+				// A staff save leaves an uncreated subroom filed under the room's creator.
+				subRoomCreatorId:
+					!isManager && typeof room.CreatorAccountId === 'number'
+						? room.CreatorAccountId
+						: undefined,
 			})
 			if (!result) {
 				return c.json({ success: false, error: 'This subroom does not exist!', value: null })
 			}
 
+			if (!isManager) {
+				await auditStaffRoomEdit(c, accountId, 'room_save', room, {
+					subRoomId,
+					saveId: result.save.SubRoomDataSaveId,
+				})
+			}
+
 			// `value` carries BOTH the updated room and the save just created — and `error`
-			// is null here, not the empty string the other room envelopes use.
-			await pushRoomUpdate(c, accountId, result.room)
+			// is null here, not the empty string the other room envelopes use. A staff save
+			// is pushed to the room's creator, whose open client is the one that needs it.
+			if (isManager) await pushRoomUpdate(c, accountId, result.room)
+			else if (typeof room.CreatorAccountId === 'number') {
+				await pushRoomUpdate(c, room.CreatorAccountId, result.room)
+			}
 			await attachStudioUnityAssets(c.env.DB, [result.save])
 			return c.json({
 				success: true,
@@ -4657,7 +4937,7 @@ const app = new Hono<App>()
 	)
 
 	// Modify a subroom's settings (Name/Accessibility/MaxPlayers) from the form body.
-	// Auth-gated (401) and owner-only — only the room creator may change its subrooms.
+	// Auth-gated (401) and owner/co-owner-only, like the other subroom mutations.
 	// Notifies the owner (RoomUpdate) and returns the `{ Success, Value, ErrorId, Error }`
 	// envelope at HTTP 200, matching the other owner-gated room mutations.
 	.put(
@@ -4666,8 +4946,8 @@ const app = new Hono<App>()
 			tags: ['Subrooms'],
 			summary: 'Modify a subroom’s settings',
 			description: [
-				'Sets a subroom’s `Name`, `Accessibility` and `MaxPlayers`. Owner-only — only the',
-				'room’s creator may change its subrooms, not co-owners. `name` is required;',
+				'Sets a subroom’s `Name`, `Accessibility` and `MaxPlayers`. Owner or co-owner.',
+				'`name` is required;',
 				'`accessibility` and `maxPlayers` are applied only when supplied, and a non-positive',
 				'`maxPlayers` is ignored rather than rejected.',
 			].join(' '),
@@ -4694,7 +4974,7 @@ const app = new Hono<App>()
 					Error: 'This room does not exist!',
 				})
 			}
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomResult(c, {
 					Success: false,
 					ErrorId: 'Rooms.NotOwner',
@@ -4747,8 +5027,8 @@ const app = new Hono<App>()
 
 	// Publish a subroom's staged save — promote it to the live one players load. Every
 	// non-dorm room save only STAGES (see the save route), so this is the manual step that
-	// makes edits visible. Auth-gated (401) and creator-only: co-owners may save, but
-	// only the room's owner decides what goes live. Answers the updated ROOM in the
+	// makes edits visible. Auth-gated (401) and owner/co-owner-only: whoever may
+	// save may also decide what goes live. Answers the updated ROOM in the
 	// `{ success, error, value }` envelope, like the other subroom mutations.
 	.post(
 		'/rooms/:roomId{[0-9]+}/subrooms/:subRoomId{[0-9]+}/publish_save',
@@ -4764,7 +5044,7 @@ const app = new Hono<App>()
 				'`StagedSubRoomDataSaveId` is cleared only when the published save IS the staged',
 				'one — restoring an older version keeps newer unpublished work staged.',
 				'',
-				'Owner-only: co-owners may save but not decide what goes live. A save id belonging',
+				'Owner or co-owner — anyone who may save may publish. A save id belonging',
 				'to another subroom is rejected.',
 			].join(' '),
 			security: AUTHED,
@@ -4786,7 +5066,7 @@ const app = new Hono<App>()
 
 			const room = await getRoomById(c.env.DB, roomId)
 			if (!room) return roomEnvelope(c, null, 'This room does not exist!')
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomEnvelope(c, null, 'You are not the owner of this room!')
 			}
 
@@ -4819,7 +5099,7 @@ const app = new Hono<App>()
 	// the subroom `modify` call, but this is what the client actually calls when the
 	// player flips one subroom's visibility, and the body carries the enum NAME
 	// (`accessibility=Private`), not the number the room-level `/accessibility` takes.
-	// Auth-gated (401) and owner-only, like the other subroom mutations. Answers the
+	// Auth-gated (401) and owner/co-owner-only, like the other subroom mutations. Answers the
 	// updated ROOM in the `{ success, error, value }` envelope — the client re-renders
 	// the room's subroom list from `value`, the same as subroom create/delete.
 	.put(
@@ -4831,8 +5111,7 @@ const app = new Hono<App>()
 				'A subroom’s own visibility, independent of the room’s top-level `Accessibility`.',
 				'The client sends the `RoomAccessibility` NAME here (`accessibility=Private`) rather',
 				'than the ordinal the room-level route takes, so both forms are accepted; an',
-				'unrecognised value is rejected. Owner-only — only the room’s creator may change',
-				'its subrooms, not co-owners.',
+				'unrecognised value is rejected. Owner or co-owner.',
 				'',
 				'Answers the updated ROOM, not the bare subroom, so the client can re-render the',
 				'room’s subroom list from `value`.',
@@ -4856,7 +5135,7 @@ const app = new Hono<App>()
 
 			const room = await getRoomById(c.env.DB, roomId)
 			if (!room) return roomEnvelope(c, null, 'This room does not exist!')
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomEnvelope(c, null, 'You are not the owner of this room!')
 			}
 			if (!findSubRoom(room, subRoomId)) {
@@ -4909,15 +5188,14 @@ const app = new Hono<App>()
 				'reads back with `true` at its own role. `Value` is a string — usually `True`/`False`,',
 				'but it is kept verbatim, since not every permission’s UI is a True/False picker.',
 				'',
-				'What this feeds is `GET /photon_access_token`. For a manager it serves the WHOLE',
-				'table — a row per (permission, role) for every role tier, stored entries with',
-				'`Override: true` and the rest `false` — which is what this screen reads back: a',
-				'cell with no row at its exact role snaps back to the default as soon as it is',
-				'toggled. For everyone else it serves only the entries that reach THEIR role: one at',
-				'their role, else one at a lower role (a Role 0 grant reaches everyone), over the',
-				'role’s defaults. One naming a pair the defaults don’t carry (e.g. `CAN_INVITE`) is',
-				'served too. The overrides apply to the subroom the caller is standing in, resolved',
-				'from presence.',
+				'Feeds `GET /photon_access_token` and live `PhotonAccessToken` updates. A manager',
+				'receives a resolved table for every role; everyone else receives their own values.',
+				'Each role uses its exact stored override or its own default. Visitor, Host,',
+				'Moderator, Contributor, CoOwner and Creator settings do not inherit from each other.',
+				'All resolved rows use `Override: true` so the native client applies independent',
+				'values. Sending `Override: false` in a PUT still clears only that',
+				'stored pair and restores the default for that role. Saved updates reach players in the',
+				'affected subroom through refreshed `PhotonAccessToken` notifications.',
 				'',
 				'Gated to the room’s managers — its creator or a co-owner (`canManageRoom`), as the',
 				'other room-admin writes are. Answers the whole ROOM under `Value` in the PascalCase',
@@ -4959,17 +5237,36 @@ const app = new Hono<App>()
 			// Et servie comme `GET /rooms/{id}` la sert (`serveRoom`), sinon les deux réponses
 			// divergent sur les champs que la lecture normalise.
 			const updated = (await getRoomById(c.env.DB, roomId)) ?? room
-			return c.json({
-				Value: serveRoom(updated),
-				Success: true,
-				Error: null,
-				error_id: null,
-			})
+			// Refresh the live table: the Room DTO response does not contain permissions.
+			const overrides = await getSubRoomPermissions(c.env.DB, subRoomId)
+			const playerIds = new Set(await getPlayerIdsInRoom(c.env.DB, roomId))
+			playerIds.add(accountId)
+			await Promise.all(
+				[...playerIds].map(async (playerId) => {
+					const instance = (await getPresence<PresenceView>(c.env.DB, playerId))?.roomInstance
+					if (instance?.roomId !== roomId || instance.subRoomId !== subRoomId) return
+					try {
+						await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayer(
+							playerId,
+							NotificationType.PhotonAccessToken,
+							photonAccessToken(
+								playerId,
+								instance.roomInstanceId ?? null,
+								roleIn(room, playerId),
+								overrides
+							)
+						)
+					} catch (err) {
+						logger.error('could not push permission update', { err, playerId, roomId, subRoomId })
+					}
+				})
+			)
+			return c.json({ Value: serveRoom(updated), Success: true, Error: null, error_id: null })
 		}
 	)
 
 	// Clone a subroom into a new subroom of the same room (fresh SubRoomId, same
-	// scene/settings/data). Auth-gated (401) and owner-only. Notifies the owner and
+	// scene/settings/data). Auth-gated (401) and owner/co-owner-only. Notifies the owner and
 	// returns the updated ROOM in the `{ success, error, value }` envelope — NOT the new
 	// subroom, even though the new subroom is what the call produces. The client
 	// re-renders the room's subroom list from `value`, the same as subroom
@@ -4982,7 +5279,7 @@ const app = new Hono<App>()
 			description: [
 				'Copies a subroom into a new subroom of the SAME room — same scene, settings and saved',
 				'data blobs, so it loads identical content — with a fresh globally-unique `SubRoomId`.',
-				'Owner-only.',
+				'Owner or co-owner (`CreatorAccountId` or a Creator/CoOwner role).',
 				'',
 				'Answers the updated ROOM, not the new subroom — the client re-renders the room’s',
 				'subroom list from `value`. Unlike the room-level `/clone`, whose `value` IS the new',
@@ -5006,7 +5303,7 @@ const app = new Hono<App>()
 
 			const room = await getRoomById(c.env.DB, roomId)
 			if (!room) return roomEnvelope(c, null, 'This room does not exist!')
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomEnvelope(c, null, 'You are not the owner of this room!')
 			}
 
@@ -5019,8 +5316,8 @@ const app = new Hono<App>()
 	)
 
 	// Move a subroom into another room (form body `newRoomId`). Auth-gated (401), and the
-	// caller must be able to MANAGE both rooms — owner or co-owner, unlike the creator-only
-	// gate on the other subroom mutations. Answers the SOURCE room in the PascalCase
+	// caller must be able to MANAGE both rooms — owner or co-owner, like the other subroom
+	// mutations, but on both rooms. Answers the SOURCE room in the PascalCase
 	// `{ Value, Success, Error, error_id }` envelope, not the lowercase one its siblings use.
 	.post(
 		'/rooms/:roomId{[0-9]+}/subrooms/:subRoomId{[0-9]+}/move',
@@ -5084,12 +5381,12 @@ const app = new Hono<App>()
 			await pushRoomUpdate(c, accountId, result.room)
 			const target = await getRoomById(c.env.DB, newRoomId)
 			if (target) await pushRoomUpdate(c, accountId, target)
-			return c.json({ Value: result.room, Success: true, Error: null, error_id: null })
+			return c.json({ Value: serveRoom(result.room), Success: true, Error: null, error_id: null })
 		}
 	)
 
 	// Create a new (empty) subroom in a room (form body `name`). Auth-gated (401) and
-	// owner-only. Mints a fresh globally-unique SubRoomId, bases the scene/capacity on the
+	// owner/co-owner-only. Mints a fresh globally-unique SubRoomId, bases the scene/capacity on the
 	// room's first subroom, notifies the owner (RoomUpdate), and returns the updated ROOM
 	// in the `{ success, error, value }` envelope (the client re-renders the room's subroom
 	// list from `value`, so it's the whole room, not the bare subroom).
@@ -5099,7 +5396,7 @@ const app = new Hono<App>()
 			tags: ['Subrooms'],
 			summary: 'Create a subroom',
 			description: [
-				'Adds an empty subroom to a room. Owner-only. It mints a fresh globally-unique',
+				'Adds an empty subroom to a room. Owner or co-owner. It mints a fresh globally-unique',
 				'`SubRoomId` (the game numbers subrooms from one sequence, not per room) and inherits',
 				'the scene and capacity of the room’s first existing subroom.',
 				'',
@@ -5123,7 +5420,7 @@ const app = new Hono<App>()
 			const roomId = Number.parseInt(c.req.param('roomId'), 10)
 			const room = await getRoomById(c.env.DB, roomId)
 			if (!room) return roomEnvelope(c, null, 'This room does not exist!')
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomEnvelope(c, null, 'You are not the owner of this room!')
 			}
 
@@ -5141,7 +5438,7 @@ const app = new Hono<App>()
 		}
 	)
 
-	// Delete a subroom from a room. Auth-gated (401) and owner-only. Refuses to remove a
+	// Delete a subroom from a room. Auth-gated (401) and owner/co-owner-only. Refuses to remove a
 	// room's only subroom. Notifies the owner (RoomUpdate) and returns the updated ROOM in
 	// the `{ success, error, value }` envelope (same shape as create, so the client
 	// re-renders the subroom list from `value`).
@@ -5151,7 +5448,7 @@ const app = new Hono<App>()
 			tags: ['Subrooms'],
 			summary: 'Delete a subroom',
 			description: [
-				'Removes a subroom from a room. Owner-only, and it refuses to remove a room’s only',
+				'Removes a subroom from a room. Owner or co-owner, and it refuses to remove a room’s only',
 				'subroom — that would leave the room with no scene to load. Any saved-data blob the',
 				'subroom pointed at is left in R2, the same way deleting a room leaves the photos',
 				'taken in it. Answers the updated ROOM, like create.',
@@ -5174,7 +5471,7 @@ const app = new Hono<App>()
 
 			const room = await getRoomById(c.env.DB, roomId)
 			if (!room) return roomEnvelope(c, null, 'This room does not exist!')
-			if (room.CreatorAccountId !== accountId) {
+			if (!canManageRoom(room, accountId)) {
 				return roomEnvelope(c, null, 'You are not the owner of this room!')
 			}
 
@@ -5610,19 +5907,11 @@ const app = new Hono<App>()
 				'`RoomInstanceId` is the caller’s current instance, read from the shared `presence`',
 				'table (null when they’re in none).',
 				'',
-				'The table depends on who asks. A MANAGER — the creator or a co-owner — gets the',
-				'whole table: a row per (permission, role) for every role tier (0, 10, 20, 30, 255),',
-				'because the permissions screen (`PUT …/subrooms/{subRoomId}/permissions`) reads',
-				'each cell from the row at exactly that role. An entry stored on the subroom is',
-				'served at its own role with `Override: true`; every other cell carries the value',
-				'that reaches that role (the entry at the highest lower role, else the default) with',
-				'`Override: false`, so an un-overridden cell shows and stays at its default.',
-				'',
-				'Everyone else gets their own rows only: each permission’s value for the role they',
-				'hold in the room they are standing in — the entry stored at their role, else one',
-				'stored at a lower role, else the default: managers may build, nobody else may.',
-				'Entries stored under a role they do not hold are left out. Every value is served at',
-				'Role 0 and, for a host or moderator, again at their role, all with `Override: true`.',
+				'Managers receive a resolved table for every role, including Contributor (25). Other',
+				'players receive only their own effective values, at Role 0 and their own role.',
+				'Each role uses only its exact saved overrides or its own defaults. All served',
+				'rows use `Override: true` to prevent native cross-role inheritance; the PUT clear',
+				'operation remains independent and restores its default.',
 				'',
 				'`PhotonAccessToken` is always empty: the reference server signs it with a',
 				'secret/algorithm we don’t have, and our Photon setup accepts an empty token. The',
@@ -5711,13 +6000,46 @@ async function deleteStaleRoomVotes(db: D1Database, now = Date.now()): Promise<n
 	return res.meta.changes ?? 0
 }
 
+/** The cron's period (every five minutes, wrangler.jsonc): the window each boost sweep looks back over. */
+const BOOST_SWEEP_MS = 5 * 60 * 1000
+
+/**
+ * Re-announce the rooms whose boosts lapsed since the previous run: a boost's 30-day window
+ * ends without any request, so nothing else would tell a client in the room that its count
+ * dropped. `RoomBoostCountUpdated` with the new active count goes to everyone standing in each
+ * such room (nobody present, nothing sent). Best-effort, like the rest of the sweep.
+ */
+async function announceLapsedBoosts(env: Env, scheduledTime: number): Promise<void> {
+	try {
+		const to = new Date(scheduledTime)
+		const rooms = await getRoomsWithLapsedBoosts(
+			env.DB,
+			new Date(scheduledTime - BOOST_SWEEP_MS),
+			to
+		)
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE)
+		for (const roomId of rooms) {
+			const present = await getPlayerIdsInRoom(env.DB, roomId)
+			if (present.length === 0) continue
+			await hub.notifyPlayersEphemeral(present, NotificationType.RoomBoostCountUpdated, {
+				RoomId: roomId,
+				GlobalBoostCount: await getRoomBoostCount(env.DB, roomId),
+			} satisfies RoomBoostCountUpdatedPayload)
+		}
+		if (rooms.length > 0) console.log(`room sweep: ${rooms.length} rooms' boosts lapsed`)
+	} catch (err) {
+		console.error('room sweep: boost expiry announce failed', err)
+	}
+}
+
 /**
  * Cron: sweep the short-lived rows on the shared database — `room_vote` ballots older than
  * {@link ROOM_VOTE_RETENTION_MS} and `room_invite` rows older than
  * `ROOM_INVITE_TTL_SECONDS` (both 5 minutes). Neither table is this worker's — `api` and
  * `match` own them — but both are room housekeeping, so it runs here.
  */
-async function sweepStaleRows(env: Env): Promise<void> {
+async function sweepStaleRows(env: Env, scheduledTime = Date.now()): Promise<void> {
+	await announceLapsedBoosts(env, scheduledTime)
 	const votes = await deleteStaleRoomVotes(env.DB)
 	const invites = await deleteExpiredRoomInvites(env.DB)
 	// The tagged logger is request-scoped (its middleware never runs for a cron), so
@@ -5731,7 +6053,7 @@ async function sweepStaleRows(env: Env): Promise<void> {
 export { app }
 
 export const scheduled: ExportedHandlerScheduledHandler<Env> = (_controller, env, ctx) => {
-	ctx.waitUntil(sweepStaleRows(env))
+	ctx.waitUntil(sweepStaleRows(env, _controller.scheduledTime))
 }
 
 // Standalone entry: a Worker only runs `scheduled` when it's on the default export,

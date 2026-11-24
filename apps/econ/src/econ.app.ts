@@ -6,6 +6,7 @@ import { z } from 'zod'
 import {
 	addXp,
 	canManageRoomById,
+	claimRoomBoost,
 	consumeGift,
 	countPlayersByRoom,
 	createGift,
@@ -16,14 +17,19 @@ import {
 	getPendingGifts,
 	getPlayerIdsInRoom,
 	getPresence,
+	getRoomBoostCount,
 	grantInvention,
 	levelReward,
 	levelsReached,
 	listInfluencerIds,
+	MAX_ROOM_OFFER_DESCRIPTION_LENGTH,
+	MAX_ROOM_OFFER_NAME_LENGTH,
 	movePlayerToDorm,
 	ownsInvention,
+	ROOM_BOOST_DESC,
 	SavedImageType,
 	setOutfit,
+	settleRoomBoost,
 	updateAccount,
 } from '@repo/domain'
 import { intVar, logger, withCleanSpec, withNotFound, withOnError } from '@repo/hono-helpers'
@@ -65,7 +71,12 @@ import {
 	isSpendable,
 	spendCurrency,
 } from './balance-db'
-import { getCatalogItem, getStoreListings, toCatalogAvatarItem } from './catalog-db'
+import {
+	CATALOG_AVATAR_ITEM_COLUMNS,
+	getCatalogItem,
+	getStoreListings,
+	toCatalogAvatarItem,
+} from './catalog-db'
 // `LEGACY_CLIENT_BUILD` is shared with the storefront generator rather than restated: it picks
 // which store FILE a caller is served here, and is what the generator's help names.
 import {
@@ -78,6 +89,7 @@ import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } fro
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
 	consumeConsumable,
+	getOwnedConsumableDesc,
 	countConsumable,
 	getConsumables,
 	grantConsumable,
@@ -99,6 +111,8 @@ import {
 	AwardRoomConsumablesRequest,
 	AwardRoomCurrencyRequest,
 	AwardRoomCurrencyResultList,
+	AwardRoomInventoryItemResultList,
+	AwardRoomInventoryItemsRequest,
 	AwardRoomKeyResultList,
 	AwardRoomKeysRequest,
 	BalanceEntry,
@@ -122,9 +136,12 @@ import {
 	ConsumeRoomConsumableResponse,
 	CreatePurchaseOfferRequest,
 	CreateRoomCurrencyRequest,
+	CreateRoomInventoryItemRequest,
 	CreateRoomKeyRequest,
+	CreateRoomOfferRequest,
 	CustomAvatarItemsResponse,
 	DeletePurchaseOfferRequest,
+	DeleteRoomInventoryItemResponse,
 	EquipmentUpdateRequest,
 	ErrorResponse,
 	form,
@@ -147,6 +164,7 @@ import {
 	OPTIONAL_AUTHED,
 	OwnsRoomKeysRequest,
 	OwnsRoomKeysResponse,
+	PlayerRoomInventoryItemDto,
 	PurchasableItemsRequest,
 	PurchaseRoomConsumableRequest,
 	PurchaseRoomConsumableResponse,
@@ -154,6 +172,8 @@ import {
 	PurchaseRoomCurrencyRequest,
 	PurchaseRoomKeyWithCurrencyRequest,
 	PurchaseRoomKeyWithCurrencyResponse,
+	PurchaseRoomOfferRequest,
+	PurchaseRoomOfferResponse,
 	QueryConsumablesRequest,
 	ReferralProgressResponse,
 	RemoveInfluencerBody,
@@ -167,8 +187,13 @@ import {
 	RoomCurrencyPurchaseOfferEnvelope,
 	RoomCurrencyPurchaseOffersDto,
 	RoomEconConfig,
+	RoomInventoryItemDto,
+	RoomInventoryItemEnvelope,
+	RoomInventoryItemTagDto,
 	RoomKeyDto,
 	RoomKeyEnvelope,
+	RoomOfferDto,
+	RoomOfferEnvelope,
 	RoomPurchasableList,
 	RRPlusSignUpBonus,
 	SaveOutfitRequest,
@@ -184,6 +209,7 @@ import {
 	UpdateObjectiveRequest,
 	UpdateObjectiveResponse,
 	UpdateRoomCurrencyRequest,
+	UpdateRoomInventoryItemRequest,
 	UpdateRoomKeyRequest,
 	UpsertRoomConsumableRequest,
 	WishlistEnvelope,
@@ -214,6 +240,15 @@ import {
 	updateRoomCurrency,
 } from './room-currency-db'
 import {
+	awardRoomInventoryItem,
+	deleteRoomInventoryItem,
+	getPlayerRoomInventoryItems,
+	getRoomInventoryItem,
+	getRoomInventoryItems,
+	getRoomInventoryItemTags,
+	upsertRoomInventoryItem,
+} from './room-inventory-item-db'
+import {
 	awardRoomKey,
 	claimRoomKey,
 	createRoomKey,
@@ -225,6 +260,13 @@ import {
 	releaseRoomKey,
 	updateRoomKey,
 } from './room-key-db'
+import {
+	getRoomOffer,
+	getRoomOffers,
+	ROOM_OFFER_ITEM_TYPE_INVENTORY_ITEM,
+	toRoomOfferDto,
+	upsertRoomOffer,
+} from './room-offer-db'
 import { getRoomPurchasables } from './room-purchasables-db'
 import { halloweenCatalog, halloweenIsLive } from './halloween-shop'
 import { dailyStorefront } from './daily-storefront'
@@ -246,10 +288,12 @@ import type {
 	ConsumableMappingPayload,
 	LocalRoomKeyPayload,
 	PurchaseBalanceModificationPayload,
+	RoomBoostCountUpdatedPayload,
+	RoomBoostedPayload,
 	RoomCurrencyPayload,
 } from '../../notify/src/notification-payloads'
 import type { Avatar } from './avatar-db'
-import type { CatalogRow } from './catalog-db'
+import type { CatalogAvatarItemRow, CatalogRow } from './catalog-db'
 import type {
 	ChallengeGiftBlock,
 	EquipmentGift,
@@ -261,7 +305,9 @@ import type { Equipment } from './equipment-db'
 import type { AvatarItem } from './inventory-db'
 import type { RoomConsumable, RoomConsumableInventoryItem } from './room-consumable-db'
 import type { RoomCurrency, RoomCurrencyPurchaseOffer } from './room-currency-db'
+import type { PlayerRoomInventoryItem, RoomInventoryItem } from './room-inventory-item-db'
 import type { RoomKey, RoomKeyHolding } from './room-key-db'
+import type { NewRoomOffer, RoomOffer, RoomOfferItemMapping } from './room-offer-db'
 import type { WishlistItem } from './wishlist-db'
 
 // Invention storage (owned by the `api` worker, on this same `recflare` database).
@@ -413,6 +459,18 @@ const UPDATE_CURRENCY_FAILED = 'Failed to update currency'
 const CREATE_OFFER_FAILED = 'Failed to create purchase offer'
 const DELETE_OFFER_FAILED = 'Failed to delete purchase offer'
 const SAVE_CONSUMABLE_FAILED = 'Failed to save consumable'
+const SAVE_INVENTORY_ITEM_FAILED = 'Failed to save inventory item'
+const DELETE_INVENTORY_ITEM_FAILED = 'Failed to delete inventory item'
+const SAVE_ROOM_OFFER_FAILED = 'Failed to save room offer'
+/**
+ * `Result` on each entry of the room inventory award. 0 is the observed success; 1 for a
+ * refusal is an assumption — no refusal has been observed.
+ */
+const ROOM_INVENTORY_AWARD_OK = 0
+const ROOM_INVENTORY_AWARD_FAILED = 1
+/** What a non-nullable client `Guid` holds when it has none to give. */
+const EMPTY_GUID = '00000000-0000-0000-0000-000000000000'
+const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 /**
  * `Status` on the room-key create's `{ Status, RoomKey }` reply. 0 is the observed success
  * code; the refusal code has not been observed, so 1 is an assumption.
@@ -425,7 +483,7 @@ const ROOM_KEY_STATUS_FAILED = 1
  * config (`apps/api/static/api-config-v2.json`) tells the client, restated here so the server
  * refuses what the client already knows not to ask for.
  */
-const MAX_KEYS_PER_ROOM = 10
+const MAX_KEYS_PER_ROOM = 50
 
 /**
  * The most a room key may cost, by what it is priced in: tokens (a null `PurchaseCurrencyId`)
@@ -462,6 +520,116 @@ function roomKeyEnvelope(c: Context<App>, key: RoomKey | null) {
 	return c.json({
 		Status: key === null ? ROOM_KEY_STATUS_FAILED : ROOM_KEY_STATUS_OK,
 		RoomKey: key,
+	})
+}
+
+/**
+ * The inventory item create's envelope — the client's `RecNetResultObject<RoomInventoryItemDTO>`,
+ * the same `{ Value, Success, Error, error_id }` shape the room-currency writes answer in.
+ */
+/**
+ * The room offer create's envelope — `{ Value, Success, Error, error_id }`, as observed from
+ * the live server, with the offer projected to the client's `RoomOfferDTO` (`toRoomOfferDto`).
+ */
+function roomOfferEnvelope(c: Context<App>, value: RoomOffer | null, error?: string) {
+	return c.json({
+		Value: value ? toRoomOfferDto(value) : null,
+		Success: error === undefined,
+		Error: error ?? null,
+		error_id: null,
+	})
+}
+
+/**
+ * A room offer write's body — the whole DTO, as the client sends it to both the create and the
+ * edit — checked and normalised, or null when it is unusable. Shape only: whether each mapping
+ * names one of the room's items is the caller's to check once the room is known to be the
+ * caller's. `OriginId` is not read here; the create and the edit each decide it.
+ */
+function parseRoomOfferBody(body: Record<string, unknown>): Omit<NewRoomOffer, 'RoomId'> | null {
+	const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+	const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
+	/** An optional int: absent or null is null, an int is itself, anything else undefined. */
+	const optInt = (v: unknown): number | null | undefined =>
+		v === undefined || v === null ? null : isInt(v) ? v : undefined
+
+	// Limits are counted in characters (code points), and an over-long value is refused
+	// rather than cut: the shop shows what the owner typed, or nothing.
+	const name = str(body.Name)?.trim() ?? ''
+	if (name === '' || Array.from(name).length > MAX_ROOM_OFFER_NAME_LENGTH) return null
+	const description = str(body.Description) ?? ''
+	if (Array.from(description).length > MAX_ROOM_OFFER_DESCRIPTION_LENGTH) return null
+	if (!isInt(body.Price) || body.Price < 0) return null
+	const maxCount = body.MaxCountPerPurchase ?? 1
+	if (!isInt(maxCount) || maxCount < 1) return null
+	const maxPurchases = optInt(body.MaxNumPurchasesPerPlayer)
+	if (maxPurchases === undefined || (maxPurchases !== null && maxPurchases < 1)) return null
+	const minDynamic = optInt(body.MinimumDynamicPrice)
+	const maxDynamic = optInt(body.MaximumDynamicPrice)
+	if (minDynamic === undefined || maxDynamic === undefined) return null
+
+	// An offer may be saved with NO items — the client saves one before its contents are
+	// picked — so an absent or null list is an empty one; anything else that isn't an array
+	// is refused.
+	const rawMappings = body.ItemMappings ?? []
+	if (!Array.isArray(rawMappings)) return null
+	const mappings: RoomOfferItemMapping[] = []
+	for (const raw of rawMappings as unknown[]) {
+		const m = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>
+		const itemOriginId = str(m.ItemOriginId)?.toLowerCase() ?? ''
+		if (
+			m.ItemType !== ROOM_OFFER_ITEM_TYPE_INVENTORY_ITEM ||
+			!GUID_PATTERN.test(itemOriginId) ||
+			!isInt(m.Count) ||
+			m.Count < 1
+		) {
+			return null
+		}
+		mappings.push({ ItemType: m.ItemType, ItemOriginId: itemOriginId, Count: m.Count })
+	}
+
+	return {
+		// Masked like every other player-typed string a room shows its visitors.
+		Name: censorSwears(name),
+		Description: censorSwears(description),
+		ImageName: str(body.ImageName),
+		Price: body.Price,
+		HasDynamicPrice: body.HasDynamicPrice === true,
+		MinimumDynamicPrice: minDynamic,
+		MaximumDynamicPrice: maxDynamic,
+		MaxNumPurchasesPerPlayer: maxPurchases,
+		MaxCountPerPurchase: maxCount,
+		ItemMappings: mappings,
+		// The create sends `PriceUnitId`; `PriceUnitOriginId` is the DTO's name for it, accepted
+		// in case a client echoes a read offer back.
+		PriceUnitId: body.PriceUnitId ?? body.PriceUnitOriginId ?? null,
+		AllowRename: body.AllowRename === true,
+		Visibility: isInt(body.Visibility) ? body.Visibility : 0,
+		IsGiftable: body.IsGiftable === true,
+	}
+}
+
+/** Whether every mapping names an inventory item the room defines. */
+async function roomDefinesMappedItems(
+	db: D1Database,
+	roomId: number,
+	mappings: RoomOfferItemMapping[]
+): Promise<boolean> {
+	if (mappings.length === 0) return true
+	const roomItems = new Set((await getRoomInventoryItems(db, roomId)).map((item) => item.OriginId))
+	return mappings.every((m) => roomItems.has(m.ItemOriginId))
+}
+
+function roomInventoryItemEnvelope(
+	c: Context<App>,
+	value: RoomInventoryItem | null,
+	error?: string
+) {
+	return c.json({
+		Value: value,
+		Success: error === undefined,
+		Error: error ?? null,
+		error_id: null,
 	})
 }
 
@@ -639,6 +807,44 @@ const isRroConsumable = (consumableItemDesc: string): boolean =>
  * client uses it to update/remove the item from inventory. Best-effort: a hub failure
  * is logged and swallowed, since the consume has already committed.
  */
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Announce a recorded room boost (2026): `RoomBoosted` to the booster, whose client then
+ * refetches the room's count and its own, and `RoomBoostCountUpdated` with the room's new active
+ * count to everyone standing in the room and the booster, whose clients redraw the room's boost
+ * text and badges from it. Ephemeral and best-effort: the boost is already stored.
+ */
+async function pushRoomBoosted(
+	c: Context<App>,
+	boost: { roomId: number; accountId: number; requestId: string }
+): Promise<void> {
+	try {
+		const hub = c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE)
+		await hub.notifyPlayersEphemeral([boost.accountId], NotificationType.RoomBoosted, {
+			// A System.Guid on the client: anything else fails the frame.
+			RequestId: GUID.test(boost.requestId) ? boost.requestId : crypto.randomUUID(),
+			RoomId: boost.roomId,
+			AccountId: boost.accountId,
+		} satisfies RoomBoostedPayload)
+		const present = await getPlayerIdsInRoom(c.env.DB, boost.roomId)
+		await hub.notifyPlayersEphemeral(
+			[...new Set([...present, boost.accountId])],
+			NotificationType.RoomBoostCountUpdated,
+			{
+				RoomId: boost.roomId,
+				GlobalBoostCount: await getRoomBoostCount(c.env.DB, boost.roomId),
+			} satisfies RoomBoostCountUpdatedPayload
+		)
+	} catch (err) {
+		logger.error('failed to push room boost notifications', {
+			roomId: boost.roomId,
+			accountId: boost.accountId,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+}
+
 async function pushConsumableRemoved(
 	c: Context<App>,
 	accountId: number,
@@ -1933,6 +2139,18 @@ function boxAvatarItemType(drop: StoreGiftDrop): number | null {
 	return isAvatarItem ? (drop.AvatarItemType ?? 0) : null
 }
 
+/**
+ * The custom avatar item a catalog drop's box holds, or null. The 2025 store sells five
+ * hundred first-party custom items as ordinary numbered listings whose drop names the item by
+ * `CustomAvatarItemId` (and leaves `AvatarItemDesc` empty), so a box built from the drop must
+ * carry the guid — without it the box names nothing at all, though the item was granted.
+ */
+function boxCustomAvatarItemId(drop: StoreGiftDrop): string | null {
+	return typeof drop.CustomAvatarItemId === 'string' && drop.CustomAvatarItemId !== ''
+		? drop.CustomAvatarItemId
+		: null
+}
+
 function toGiftContent(
 	giftDrop: StoreGiftDrop,
 	message: string,
@@ -1951,6 +2169,7 @@ function toGiftContent(
 		ConsumablePreExistingCount: consumablePreExistingCount,
 		AvatarItemDesc: giftDrop.AvatarItemDesc,
 		AvatarItemType: boxAvatarItemType(giftDrop),
+		CustomAvatarItemId: boxCustomAvatarItemId(giftDrop),
 		CurrencyType: giftDrop.CurrencyType,
 		Currency: giftDrop.Currency,
 		Xp: giftDrop.Xp ?? 0,
@@ -2032,6 +2251,7 @@ async function pushGiftReceived(
 		ConsumableItemDesc: gift.drop.ConsumableItemDesc,
 		AvatarItemDesc: gift.drop.AvatarItemDesc,
 		AvatarItemType: boxAvatarItemType(gift.drop),
+		CustomAvatarItemId: boxCustomAvatarItemId(gift.drop),
 		EquipmentPrefabName: gift.drop.EquipmentPrefabName,
 		EquipmentModificationGuid: gift.drop.EquipmentModificationGuid,
 		CurrencyType: gift.drop.CurrencyType,
@@ -2665,7 +2885,7 @@ function toGiftPackage(
 		ConsumableItemDesc: drop.ConsumableItemDesc,
 		AvatarItemType: boxAvatarItemType(drop),
 		AvatarItemDesc: drop.AvatarItemDesc,
-		CustomAvatarItemId: null,
+		CustomAvatarItemId: boxCustomAvatarItemId(drop),
 		EquipmentPrefabName: drop.EquipmentPrefabName,
 		EquipmentModificationGuid: drop.EquipmentModificationGuid,
 		CurrencyType: drop.CurrencyType,
@@ -2967,6 +3187,13 @@ const GAME_REWARD_TOKENS = 250
 const GAME_REWARD_DAILY_TOKEN_CAP = 1250
 
 /**
+ * What Rec Room Plus multiplies the game-reward tokens by — the payout AND the daily cap, so a
+ * subscriber still gets five claims' worth a day, each worth double. FirstActivityOfDay's
+ * bonus doubles too. Read from the token's `rn.plus` at claim time (`isSubscriber`).
+ */
+const PLUS_GAME_REWARD_TOKEN_MULTIPLIER = 2
+
+/**
  * The reward types whose tokens draw on the daily allowance: the client's ask after a match
  * and after a quest. {@link FIRST_ACTIVITY_OF_DAY} pays its own on top, outside the cap.
  */
@@ -2993,7 +3220,7 @@ const GAME_REWARD_TOKENS_MESSAGE = 'Activity bonus!'
  * {@link toGameRewardDrop}, `grantGiftDrop` creates only the box from it — the tokens are
  * credited to the balance separately, and the copy here is what the box displays.
  */
-function toGameRewardTokensDrop(): StoreGiftDrop {
+function toGameRewardTokensDrop(tokens: number): StoreGiftDrop {
 	return {
 		FriendlyName: '',
 		Tooltip: '',
@@ -3004,7 +3231,7 @@ function toGameRewardTokensDrop(): StoreGiftDrop {
 		EquipmentModificationGuid: '',
 		Rarity: 0,
 		Context: GIFT_CONTEXT_GAME_REWARDS_TOKENS,
-		Currency: GAME_REWARD_TOKENS,
+		Currency: tokens,
 		CurrencyType: CurrencyType.RecCenterTokens,
 		Xp: 0,
 	}
@@ -3620,11 +3847,16 @@ const app = new Hono<App>({ strict: false })
 			// closest thing to the reference's "catalogue order" there is — then filtered here.
 			// One statement whatever was asked: the client posts hundreds of descs at a time, and
 			// D1 binds at most a hundred parameters, so an `IN (...)` of the request cannot be.
+			// Named columns, not `*`: `listing` is megabytes this never reads. And `+kind`, which
+			// keeps the planner off `idx_catalog_name` — that index answers in NAME order and
+			// costs a sort of the whole kind, where a plain scan is already in rowid order (and
+			// avatar items are most of the table, so the index saves it nothing).
 			const { results } = await c.env.DB.prepare(
-				'SELECT * FROM catalog WHERE kind = ?1 ORDER BY rowid'
+				`SELECT ${CATALOG_AVATAR_ITEM_COLUMNS.join(', ')} FROM catalog
+				 WHERE +kind = ?1 ORDER BY rowid`
 			)
 				.bind(CatalogKind.AvatarItem)
-				.all<CatalogRow>()
+				.all<CatalogAvatarItemRow>()
 			// 2025's BGJHOEKDNED carries `AvatarItemId` as a non-nullable int, while a catalogue
 			// row for a store listing can have no id (null). A null in that field costs the
 			// 2025 client the whole response, so only that build gets 0 there; 2023 keeps the
@@ -5987,33 +6219,865 @@ const app = new Hono<App>({ strict: false })
 		}
 	)
 
-	// The room-economy surface the client asks for on entering a room: the room's own
-	// inventory/offers/gift-drop shops and the caller's slice of them. Nothing here is
-	// stored yet, so every one is an empty list — the client reads that as "this room
-	// sells nothing" and renders no shop, where a 404 stalls the room load instead.
+	// Room inventory items — the things a room DEFINES for its players to hold (the client's
+	// `RoomInventoryItem` family; NOT the consumables, whose table took the `room_inventory`
+	// name first). The client asks for all three lists on entering a room, and each must be
+	// an ARRAY whatever happens: `null` resolves and then NREs on the consumer, and `{}`
+	// throws Malformed Response. So an unknown room, or a room id that isn't a number, is `[]`.
 	//
-	// The `/player` and `purchaseCounts` variants are caller-scoped but deliberately
-	// unauthed, matching the `roomConsumable/.../me` stub above: an empty list is the
-	// same answer for every caller, so there's nothing to protect until something
-	// writes here. Gate them when they start returning real data.
+	// A room's item definitions. Public, like its shop and its currencies.
 	.get(
 		'/econ/roomInventory/room/:roomId',
-		listRoute('A room’s inventory', 'Empty stub so the client doesn’t 404'),
-		(c) => c.json([])
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'A room’s inventory items',
+			description: [
+				'A bare array of the items the room defines — the client’s `RoomInventoryItemDTO`,',
+				'12 keys — oldest first. `Properties` is a JSON blob served AS A STRING, verbatim.',
+				'`NewTags` is a write input and is always `[]` here.',
+				'',
+				'Public. A room that defines nothing, and an unknown room, are both `[]` — never',
+				'null and never `{}`, which the client cannot read.',
+			].join('\n'),
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room whose items to list',
+					schema: { type: 'integer' },
+				},
+			],
+			responses: { 200: json(RoomInventoryItemDto.array(), 'The room’s items, oldest first') },
+		}),
+		async (c) => {
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return c.json([])
+			return c.json(await getRoomInventoryItems(c.env.DB, roomId))
+		}
 	)
+	// Define an item in a room. Auth-gated (401) and gated to the room's creator or a co-owner
+	// (403), like the room's shop. The request body has NOT been observed — only that the
+	// client sends one and reads `RecNetResultObject<RoomInventoryItemDTO>` back — so it is
+	// taken to be that same DTO as JSON.
+	.post(
+		'/econ/roomInventory/room/:roomId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Create a room inventory item',
+			description: [
+				'Defines an item in the room and answers it inside the',
+				'`{ Value, Success, Error, error_id }` envelope.',
+				'',
+				'The body is ASSUMED to be the `RoomInventoryItemDTO` as JSON (it has not been',
+				'observed). `OriginId` absent, null or all-zero mints an id; one naming an item this',
+				'room already defines REPLACES that item, keeping its `CreatedAt`; one naming another',
+				'room’s item is refused. The room is always the path’s — a body `RoomId` is ignored.',
+				'',
+				'`NewTags` are created in the room (an entry naming a tag the room already has',
+				'resolves to it) and attached after `TagIds`, from which ids that are not this',
+				'room’s tags are dropped. The response’s `NewTags` are those tags with their ids.',
+				'',
+				'Gated to the room’s creator or a co-owner; a valid token from anyone else is a 403.',
+				'An unusable body or an unknown room is a 200 carrying `Success: false`.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room to define the item in',
+					schema: { type: 'integer' },
+				},
+			],
+			requestBody: jsonBody(CreateRoomInventoryItemRequest, 'The item to define'),
+			responses: {
+				200: json(
+					RoomInventoryItemEnvelope,
+					'The item as stored, or a rejection with `Success: false`'
+				),
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s creator or a co-owner (empty body)' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const failed = () => roomInventoryItemEnvelope(c, null, SAVE_INVENTORY_ITEM_FAILED)
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return failed()
+
+			const body = (await c.req.json<Record<string, unknown>>().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null
+			if (!body || typeof body !== 'object') return failed()
+
+			const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+			const int = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) ? v : 0)
+
+			const name = str(body.Name)?.trim() ?? ''
+			if (name === '') return failed()
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, accountId)
+			if (canManage === null) return failed()
+			if (!canManage) return c.body(null, 403)
+
+			// A non-nullable Guid arrives as all zeroes when the client has none to give, so
+			// that mints one just as an absent id does. An id already in use must be this
+			// room's: the permission check above was against the path's room, and must not be
+			// spent on an item that lives somewhere else.
+			let originId = str(body.OriginId)?.toLowerCase() ?? null
+			if (originId === null || originId === EMPTY_GUID) {
+				originId = crypto.randomUUID()
+			} else {
+				if (!GUID_PATTERN.test(originId)) return failed()
+				const existing = await getRoomInventoryItem(c.env.DB, originId)
+				if (existing && existing.RoomId !== roomId) return failed()
+			}
+
+			const newTags = (Array.isArray(body.NewTags) ? body.NewTags : [])
+				.filter((t): t is Record<string, unknown> => typeof t === 'object' && t !== null)
+				.map((t) => ({
+					Name: censorSwears(str(t.Name)?.trim() ?? ''),
+					Properties: str(t.Properties),
+				}))
+				.filter((t) => t.Name !== '')
+
+			const item = await upsertRoomInventoryItem(c.env.DB, originId, {
+				RoomId: roomId,
+				// Masked like every other player-typed string a room shows its visitors.
+				Name: censorSwears(name),
+				Description: censorSwears(str(body.Description) ?? ''),
+				ImageName: str(body.ImageName),
+				Properties: str(body.Properties),
+				TagIds: (Array.isArray(body.TagIds) ? body.TagIds : []).filter((id): id is number =>
+					Number.isInteger(id)
+				),
+				NewTags: newTags,
+				// A byte in the client's model.
+				IconShape: Math.min(255, Math.max(0, int(body.IconShape))),
+				IconColor: int(body.IconColor),
+			})
+			return roomInventoryItemEnvelope(c, item)
+		}
+	)
+	// Edit an item — the client's `UpdateRoomInventoryItem`. Same gates and same envelope as
+	// the create. The body is "the updated fields" and has not been observed, so it is MERGED:
+	// a key the body carries replaces the stored value, a key it omits is left alone. That is
+	// right whether the client sends the whole DTO back or only what changed — a replace
+	// would wipe every field a partial body didn't mention.
+	.put(
+		'/econ/roomInventory/items/:roomId/:originId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Update a room inventory item',
+			description: [
+				'Edits an item the room defines and answers it inside the',
+				'`{ Value, Success, Error, error_id }` envelope, like the create.',
+				'',
+				'The body (JSON, not observed) is MERGED onto the stored item: `Name`,',
+				'`Description`, `ImageName`, `Properties`, `TagIds`, `IconShape` and `IconColor`',
+				'each replace the stored value when the body carries the key and are kept when it',
+				'does not. `NewTags` are created in the room and attached, as on the create.',
+				'`OriginId`, `RoomId` and `CreatedAt` never change; `ModifiedAt` is set to now.',
+				'',
+				'Gated to the room’s creator or a co-owner; a valid token from anyone else is a 403.',
+				'An item that is not this room’s, an unknown room, or an unusable body (a blank',
+				'`Name` included) is a 200 carrying `Success: false`.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room that defines the item',
+					schema: { type: 'integer' },
+				},
+				{
+					name: 'originId',
+					in: 'path',
+					required: true,
+					description: 'The item’s `OriginId`',
+					schema: { type: 'string' },
+				},
+			],
+			requestBody: jsonBody(UpdateRoomInventoryItemRequest, 'The fields to change'),
+			responses: {
+				200: json(
+					RoomInventoryItemEnvelope,
+					'The item as it now stands, or a rejection with `Success: false`'
+				),
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s creator or a co-owner (empty body)' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const failed = () => roomInventoryItemEnvelope(c, null, SAVE_INVENTORY_ITEM_FAILED)
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return failed()
+
+			const body = (await c.req.json<Record<string, unknown>>().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null
+			if (!body || typeof body !== 'object') return failed()
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, accountId)
+			if (canManage === null) return failed()
+			if (!canManage) return c.body(null, 403)
+
+			// The item must be the PATH room's: that is the room the check above was made
+			// against.
+			const existing = await getRoomInventoryItem(c.env.DB, c.req.param('originId').toLowerCase())
+			if (!existing || existing.RoomId !== roomId) return failed()
+
+			const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+			const has = (key: string) => key in body
+
+			const name = has('Name') ? (str(body.Name)?.trim() ?? '') : existing.Name
+			if (name === '') return failed()
+
+			const newTags = (Array.isArray(body.NewTags) ? body.NewTags : [])
+				.filter((t): t is Record<string, unknown> => typeof t === 'object' && t !== null)
+				.map((t) => ({
+					Name: censorSwears(str(t.Name)?.trim() ?? ''),
+					Properties: str(t.Properties),
+				}))
+				.filter((t) => t.Name !== '')
+
+			const item = await upsertRoomInventoryItem(c.env.DB, existing.OriginId, {
+				RoomId: roomId,
+				Name: has('Name') ? censorSwears(name) : existing.Name,
+				Description: has('Description')
+					? censorSwears(str(body.Description) ?? '')
+					: existing.Description,
+				ImageName: has('ImageName') ? str(body.ImageName) : existing.ImageName,
+				Properties: has('Properties') ? str(body.Properties) : existing.Properties,
+				TagIds: Array.isArray(body.TagIds)
+					? body.TagIds.filter((id): id is number => Number.isInteger(id))
+					: existing.TagIds,
+				NewTags: newTags,
+				IconShape:
+					typeof body.IconShape === 'number' && Number.isInteger(body.IconShape)
+						? Math.min(255, Math.max(0, body.IconShape))
+						: existing.IconShape,
+				IconColor:
+					typeof body.IconColor === 'number' && Number.isInteger(body.IconColor)
+						? body.IconColor
+						: existing.IconColor,
+			})
+			return roomInventoryItemEnvelope(c, item)
+		}
+	)
+	// Remove an item. Same gates as the edit. The reply is the STATUS envelope —
+	// `{ Success, Error, error_id }` with NO `Value` key, as observed from the live server —
+	// not the item envelope the create and the edit answer in.
+	.delete(
+		'/econ/roomInventory/items/:roomId/:originId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Delete a room inventory item',
+			description: [
+				'Removes an item the room defines, along with what every player holds of it. The',
+				'room’s tags are left alone. Answers `{ Success, Error, error_id }` — no `Value`.',
+				'',
+				'Deleting an item the room does not define (already deleted, or another room’s) is',
+				'still a success and removes nothing: the item is not there, which is what was asked.',
+				'',
+				'Gated to the room’s creator or a co-owner; a valid token from anyone else is a 403.',
+				'An unknown room is a 200 carrying `Success: false`.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room that defines the item',
+					schema: { type: 'integer' },
+				},
+				{
+					name: 'originId',
+					in: 'path',
+					required: true,
+					description: 'The item’s `OriginId`',
+					schema: { type: 'string' },
+				},
+			],
+			responses: {
+				200: json(DeleteRoomInventoryItemResponse, 'The outcome'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s creator or a co-owner (empty body)' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const failed = () =>
+				c.json({ Success: false, Error: DELETE_INVENTORY_ITEM_FAILED, error_id: null })
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return failed()
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, accountId)
+			if (canManage === null) return failed()
+			if (!canManage) return c.body(null, 403)
+
+			await deleteRoomInventoryItem(c.env.DB, roomId, c.req.param('originId').toLowerCase())
+			return c.json({ Success: true, Error: null, error_id: null })
+		}
+	)
+	// Give the CALLER some of a room's items. Auth-gated (401); everything else is reported
+	// per entry, like the consumable award. Both shapes are bare arrays, as observed.
+	.post(
+		'/econ/roomInventory/v2/award',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Award room inventory items to the caller',
+			description: [
+				'Adds to what the CALLER holds of a room’s inventory items — the token says who is',
+				'being given them, and there is no recipient in the body.',
+				'',
+				'The body is a BARE ARRAY of `{ RoomId, RoomInventoryItemOriginId, Quantity,',
+				'ConcurrencyCodes: { CurrentConcurrencyCode, NewConcurrencyCode } }`, and the answer',
+				'a bare array of `{ Result, PlayerRoomInventoryItem }`, one per entry in the order',
+				'sent. `Result` 0 carries the holding as it now stands — `Count` is the RESULTING',
+				'total, never the change, and `ConcurrencyCode` is the entry’s `NewConcurrencyCode`.',
+				'',
+				'Each entry stands alone: one naming an item its `RoomId` does not define, or a',
+				'`Quantity` that is not an integer, answers `Result` 1 with a null',
+				'`PlayerRoomInventoryItem` and leaves the rest to land. (The refusal shape is an',
+				'assumption — only success has been observed.)',
+				'',
+				'`CurrentConcurrencyCode` is accepted and NOT checked — no optimistic concurrency is',
+				'implemented, as with the room consumables. `Quantity` may be negative, which takes',
+				'items away; a count floors at zero.',
+				'',
+				'NOTE: this awards to whoever is asking, and no room membership is checked — the same',
+				'self-service faucet the consumable award is.',
+			].join('\n'),
+			security: AUTHED,
+			requestBody: jsonBody(AwardRoomInventoryItemsRequest, 'The items to give the caller'),
+			responses: {
+				200: json(AwardRoomInventoryItemResultList, 'One result per entry, in the order sent'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+
+			// The answer is a list of entry results, so a body with no entries is `[]` —
+			// never null or `{}`.
+			const body = await c.req.json<unknown>().catch(() => null)
+			if (!Array.isArray(body)) return c.json([])
+
+			const results = []
+			for (const entry of body as unknown[]) {
+				const request = (typeof entry === 'object' && entry !== null ? entry : {}) as {
+					RoomId?: unknown
+					RoomInventoryItemOriginId?: unknown
+					Quantity?: unknown
+					ConcurrencyCodes?: { NewConcurrencyCode?: unknown } | null
+				}
+				const originId =
+					typeof request.RoomInventoryItemOriginId === 'string'
+						? request.RoomInventoryItemOriginId.toLowerCase()
+						: null
+				const code = request.ConcurrencyCodes?.NewConcurrencyCode
+				const held =
+					originId !== null &&
+					Number.isInteger(request.RoomId) &&
+					Number.isInteger(request.Quantity)
+						? await awardRoomInventoryItem(
+								c.env.DB,
+								accountId,
+								request.RoomId as number,
+								originId,
+								request.Quantity as number,
+								// The client reads a non-nullable Guid, so an entry naming no
+								// new code is given one rather than a null.
+								typeof code === 'string' && GUID_PATTERN.test(code.toLowerCase())
+									? code.toLowerCase()
+									: crypto.randomUUID()
+							)
+						: null
+				results.push({
+					Result: held === null ? ROOM_INVENTORY_AWARD_FAILED : ROOM_INVENTORY_AWARD_OK,
+					PlayerRoomInventoryItem: held,
+				})
+			}
+			return c.json(results)
+		}
+	)
+	// What the CALLER holds of a room's items. Auth-gated (401), like the consumables' `/me`.
 	.get(
 		'/econ/roomInventory/room/:roomId/player',
-		listRoute('The caller’s inventory in a room', 'Empty stub'),
-		(c) => c.json([])
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'The caller’s inventory in a room',
+			description: [
+				'A bare array of what the caller holds of the room’s inventory items — the client’s',
+				'`PlayerRoomInventoryItemDTO`: `{ RoomId, RoomInventoryItemOriginId, Count,',
+				'ConcurrencyCode, CreatedAt, ModifiedAt }`, in the order the room defined the items.',
+				'',
+				'Rows are written by `POST /econ/roomInventory/v2/award`. An unknown room,',
+				'or one the caller holds nothing in, is `[]` — never null and never `{}`.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room whose items to list',
+					schema: { type: 'integer' },
+				},
+			],
+			responses: {
+				200: json(PlayerRoomInventoryItemDto.array(), 'What the caller holds'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const id = await authedId(c)
+			if (id === null) return unauthorized(c)
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return c.json([])
+			return c.json(await getPlayerRoomInventoryItems(c.env.DB, roomId, id))
+		}
 	)
+	// A room's tags. Public, like the definitions that name them.
 	.get(
 		'/econ/roomInventoryItemTags/room/:roomId',
-		listRoute('A room’s inventory item tags', 'Empty stub'),
-		(c) => c.json([])
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'A room’s inventory item tags',
+			description: [
+				'A bare array of the room’s tags — the client’s `RoomInventoryItemTagDTO`:',
+				'`{ TagId, Name, Properties }`, oldest first. Tags are created by the `NewTags` an',
+				'item create carries. A room with none, and an unknown room, are both `[]`.',
+			].join('\n'),
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room whose tags to list',
+					schema: { type: 'integer' },
+				},
+			],
+			responses: { 200: json(RoomInventoryItemTagDto.array(), 'The room’s tags, oldest first') },
+		}),
+		async (c) => {
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return c.json([])
+			return c.json(await getRoomInventoryItemTags(c.env.DB, roomId))
+		}
 	)
-	.get('/econ/roomOffer/room/:roomId', listRoute('A room’s offers', 'Empty stub'), (c) =>
-		c.json([])
+
+	// A room's offers. Public, like the items they sell. A BARE ARRAY, the shape the stub it
+	// replaced answered and the client accepted on room entry; each element is the offer the
+	// create answers in `Value`. The client asks on entering a room, so it must be an array
+	// whatever happens — an unknown room, or an id that isn't a number, is `[]`.
+	.get(
+		'/econ/roomOffer/room/:roomId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'A room’s offers',
+			description: [
+				'A bare array of the room’s offers, oldest first — each the same offer the create',
+				'(`POST` on this path) answers in `Value`. Every offer is listed, whatever its',
+				'`Visibility` (whose values are not yet known).',
+				'',
+				'Public. A room with no offers, and an unknown room, are both `[]` — never null and',
+				'never `{}`, which the client cannot read.',
+			].join('\n'),
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room whose offers to list',
+					schema: { type: 'integer' },
+				},
+			],
+			responses: { 200: json(RoomOfferDto.array(), 'The room’s offers, oldest first') },
+		}),
+		async (c) => {
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return c.json([])
+			return c.json((await getRoomOffers(c.env.DB, roomId)).map(toRoomOfferDto))
+		}
 	)
+	// Create a room offer: a price, and the room's inventory items it gives. Auth-gated (401)
+	// and gated to the room's creator or a co-owner (403), like the items themselves. The body
+	// and the response envelope are as observed; `Value` is the client's 18-key RoomOfferDTO.
+	.post(
+		'/econ/roomOffer/room/:roomId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Create a room offer',
+			description: [
+				'Creates an offer that sells some of the room’s inventory items, and answers it inside',
+				'the `{ Value, Success, Error, error_id }` envelope, as observed. The keys of the offer',
+				'in `Value` are the client’s `RoomOfferDTO` — NOT the request’s: no `AllowRename`, the',
+				'price unit as `PriceUnitOriginId`, and a `Version` (1 on create, +1 on each replace).',
+				'',
+				'Each `ItemMappings` entry is `{ ItemType, ItemOriginId, Count }`; `ItemType` 1 is the',
+				'only type accepted, and its `ItemOriginId` must be an inventory item THIS room',
+				'defines. The list may be empty (absent or null is empty): an offer can be saved',
+				'before its contents are picked. `Count` and `MaxCountPerPurchase` are at least 1,',
+				'`Price` at least 0, `MaxNumPurchasesPerPlayer` null (no limit) or at least 1.',
+				'`Name` is 1–40 characters and `Description` at most 180, counted in code points;',
+				'an over-long one is refused, not cut.',
+				'',
+				'`OriginId` absent, null or all-zero mints an id; one naming an offer this room',
+				'already has REPLACES it, keeping its `CreatedAt`; one naming another room’s offer',
+				'is refused. `PriceUnitId` has only been seen null and is stored as sent.',
+				'',
+				'Gated to the room’s creator or a co-owner; a valid token from anyone else is a 403.',
+				'An unusable body or an unknown room is a 200 carrying `Success: false`.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room to create the offer in',
+					schema: { type: 'integer' },
+				},
+			],
+			requestBody: jsonBody(CreateRoomOfferRequest, 'The offer to create'),
+			responses: {
+				200: json(RoomOfferEnvelope, 'The offer as stored, or a rejection with `Success: false`'),
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s creator or a co-owner (empty body)' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const failed = () => roomOfferEnvelope(c, null, SAVE_ROOM_OFFER_FAILED)
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return failed()
+
+			const body = (await c.req.json<Record<string, unknown>>().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null
+			if (!body || typeof body !== 'object' || Array.isArray(body)) return failed()
+
+			const parsed = parseRoomOfferBody(body)
+			if (!parsed) return failed()
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, accountId)
+			if (canManage === null) return failed()
+			if (!canManage) return c.body(null, 403)
+
+			// Every mapped item must be one THIS room defines: the permission check was against
+			// the path's room, and an offer must not sell another room's items.
+			if (!(await roomDefinesMappedItems(c.env.DB, roomId, parsed.ItemMappings))) return failed()
+
+			// A non-nullable Guid arrives as all zeroes when the client has none to give, so
+			// that mints one just as null does. An id already in use must be this room's.
+			let originId = typeof body.OriginId === 'string' ? body.OriginId.toLowerCase() : null
+			if (originId === null || originId === EMPTY_GUID) {
+				originId = crypto.randomUUID()
+			} else {
+				if (!GUID_PATTERN.test(originId)) return failed()
+				const existing = await getRoomOffer(c.env.DB, originId)
+				if (existing && existing.RoomId !== roomId) return failed()
+			}
+
+			const offer = await upsertRoomOffer(c.env.DB, originId, { RoomId: roomId, ...parsed })
+			return roomOfferEnvelope(c, offer)
+		}
+	)
+	// Edit an offer. The body is the WHOLE offer as the create takes it (observed: the client
+	// sends every key back, with `OriginId` null — the id is the path's), so this REPLACES
+	// rather than merges, under the create's checks and gates. The path has no `room/` segment,
+	// unlike the create and the list.
+	.put(
+		'/econ/roomOffer/:roomId/:originId',
+		describeRoute({
+			tags: ['Econ'],
+			summary: 'Update a room offer',
+			description: [
+				'Replaces an offer the room has with the body — the same JSON the create takes, with',
+				'the same limits — and answers it inside the `{ Value, Success, Error, error_id }`',
+				'envelope, like the create. The offer is the path’s `originId`; the body’s `OriginId`',
+				'(sent null) is ignored. `RoomId` and `CreatedAt` never change; `ModifiedAt` is now.',
+				'',
+				'Gated to the room’s creator or a co-owner; a valid token from anyone else is a 403.',
+				'An offer that is not this room’s, an unknown room, a mapping naming an item the room',
+				'does not define, or an unusable body is a 200 carrying `Success: false`.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room that has the offer',
+					schema: { type: 'integer' },
+				},
+				{
+					name: 'originId',
+					in: 'path',
+					required: true,
+					description: 'The offer’s `OriginId`',
+					schema: { type: 'string' },
+				},
+			],
+			requestBody: jsonBody(CreateRoomOfferRequest, 'The offer as it should now stand'),
+			responses: {
+				200: json(
+					RoomOfferEnvelope,
+					'The offer as it now stands, or a rejection with `Success: false`'
+				),
+				401: UNAUTHORIZED_RESPONSE,
+				403: { description: 'Not the room’s creator or a co-owner (empty body)' },
+			},
+		}),
+		async (c) => {
+			const accountId = await authedId(c)
+			if (accountId === null) return unauthorized(c)
+			const failed = () => roomOfferEnvelope(c, null, SAVE_ROOM_OFFER_FAILED)
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			if (!Number.isInteger(roomId)) return failed()
+
+			const body = (await c.req.json<Record<string, unknown>>().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null
+			if (!body || typeof body !== 'object' || Array.isArray(body)) return failed()
+			const parsed = parseRoomOfferBody(body)
+			if (!parsed) return failed()
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, accountId)
+			if (canManage === null) return failed()
+			if (!canManage) return c.body(null, 403)
+
+			// The offer must be the PATH room's: that is the room the check above was made against.
+			const existing = await getRoomOffer(c.env.DB, c.req.param('originId').toLowerCase())
+			if (!existing || existing.RoomId !== roomId) return failed()
+			if (!(await roomDefinesMappedItems(c.env.DB, roomId, parsed.ItemMappings))) return failed()
+
+			const offer = await upsertRoomOffer(c.env.DB, existing.OriginId, {
+				RoomId: roomId,
+				...parsed,
+			})
+			return roomOfferEnvelope(c, offer)
+		}
+	)
+	// Buy an offer: the room's inventory items it maps, for the caller or as a gift. Priced in
+	// TOKENS (`PriceUnitId` null) the money goes to the room's owner, as a consumable's does; in a
+	// ROOM CURRENCY it goes to nobody. What is bought lands in `room_inventory_item_player`.
+	.post(
+		'/econ/roomOffer/:roomId/:originId/purchase',
+		describeRoute({
+			tags: ['Storefront'],
+			summary: 'Buy a room offer',
+			description: [
+				'Buys `NumOffersPurchased` of the offer: each mapping’s `Count` × that many of the',
+				'room inventory item, added to the recipient’s holding. The price is the offer’s',
+				'`Price` × `NumOffersPurchased`, in tokens when its `PriceUnitId` is null (paid to the',
+				'room’s OWNER, who gets a StorefrontBalanceUpdate; the buyer gets a',
+				'StorefrontBalancePurchase) or in that room currency (paid to nobody).',
+				'',
+				'`ExpectedTotalPrice` and `ExpectedPriceUnitOriginId` must be what the offer would',
+				'charge. The room’s creator and co-owners pay nothing and send 0 (the full price is',
+				'accepted too). `NumOffersPurchased` is 1 to `MaxCountPerPurchase`.',
+				'`GiftRecipientAccountId` sends the items to that player — only for an `IsGiftable`',
+				'offer — while the buyer still pays. `TransactionId`, `ExpectedRoomOfferVersion` and',
+				'`ConcurrencyCodeByItemOriginIdMap` are accepted and IGNORED; every holding written',
+				'gets a fresh `ConcurrencyCode`. Nothing records purchases, so',
+				'`MaxNumPurchasesPerPlayer` is not enforced, and `HasDynamicPrice` is not',
+				'implemented: `Price` is charged.',
+				'',
+				'Answers the purchase result observed from the live client: `OperationResult`,',
+				'`BalanceUpdateResult`, `TokenBalanceResponse` (the BUYER’s token total, whatever the',
+				'offer is priced in) and `PlayerRoomInventoryItems`, the RECIPIENT’s holdings of the',
+				'offer’s items. A refusal is a 200 in the same shape — `OperationResult` 1, no',
+				'holdings — with the reason in `BalanceUpdateResult`: 4 no such offer, room or item,',
+				'7 a bad count, 8 a bad or',
+				'unallowed gift recipient, 6 a price or currency that is not the offer’s, 2 not',
+				'enough to pay. Nothing is charged or given. The refusal form is an ASSUMPTION.',
+			].join('\n'),
+			security: AUTHED,
+			parameters: [
+				{
+					name: 'roomId',
+					in: 'path',
+					required: true,
+					description: 'The room that has the offer',
+					schema: { type: 'integer' },
+				},
+				{
+					name: 'originId',
+					in: 'path',
+					required: true,
+					description: 'The offer’s `OriginId`',
+					schema: { type: 'string' },
+				},
+			],
+			requestBody: jsonBody(PurchaseRoomOfferRequest, 'What to buy, and what the client saw'),
+			responses: {
+				200: json(PurchaseRoomOfferResponse, 'What the recipient now holds, or a refusal'),
+				401: UNAUTHORIZED_RESPONSE,
+			},
+		}),
+		async (c) => {
+			const buyerId = await authedId(c)
+			if (buyerId === null) return unauthorized(c)
+
+			const startingTokens = intVar(c.env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)
+			const tokens = CurrencyType.RecCenterTokens
+			const answer = async (code: number, held: PlayerRoomInventoryItem[] = []) =>
+				c.json({
+					OperationResult: code === UpdateResponse.OK ? ROOM_KEY_STATUS_OK : ROOM_KEY_STATUS_FAILED,
+					BalanceUpdateResult: code,
+					TokenBalanceResponse: {
+						Balance: await getBalance(c.env.DB, buyerId, tokens, startingTokens),
+						CurrencyType: tokens,
+						Platform: ALL_PLATFORMS,
+					},
+					PlayerRoomInventoryItems: held,
+				})
+
+			const body = (await c.req.json<Record<string, unknown>>().catch(() => null)) as Record<
+				string,
+				unknown
+			> | null
+			const request = body !== null && typeof body === 'object' && !Array.isArray(body) ? body : {}
+
+			const roomId = Number.parseInt(c.req.param('roomId'), 10)
+			const offer = await getRoomOffer(c.env.DB, c.req.param('originId').toLowerCase())
+			if (!Number.isInteger(roomId) || !offer || offer.RoomId !== roomId) {
+				return answer(UpdateResponse.NoItemAvailable)
+			}
+
+			const n = request.NumOffersPurchased
+			if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > offer.MaxCountPerPurchase) {
+				return answer(UpdateResponse.RequestedAmountNotAllowed)
+			}
+
+			const gift = request.GiftRecipientAccountId
+			if (
+				gift !== null &&
+				gift !== undefined &&
+				!(Number.isInteger(gift) && (gift as number) > 0)
+			) {
+				return answer(UpdateResponse.PlayerNotEligible)
+			}
+			const recipientId = (gift as number | null | undefined) ?? buyerId
+			if (recipientId !== buyerId && !offer.IsGiftable) {
+				return answer(UpdateResponse.PlayerNotEligible)
+			}
+
+			// Paid in the offer's own unit only. A string `PriceUnitId` names a room currency,
+			// which must be this room's; anything else the create stored is unsellable.
+			const priceUnit = offer.PriceUnitId
+			if (priceUnit !== null && typeof priceUnit !== 'string') {
+				return answer(UpdateResponse.NoItemAvailable)
+			}
+			const currencyId = priceUnit === null ? null : priceUnit.toLowerCase()
+			if (currencyId !== null) {
+				const currency = await getRoomCurrency(c.env.DB, currencyId)
+				if (!currency || currency.RoomId !== roomId) return answer(UpdateResponse.NoItemAvailable)
+			}
+			const expectedUnit =
+				typeof request.ExpectedPriceUnitOriginId === 'string' &&
+				request.ExpectedPriceUnitOriginId !== ''
+					? request.ExpectedPriceUnitOriginId.toLowerCase()
+					: null
+			if (expectedUnit !== currencyId) return answer(UpdateResponse.RequestedPriceDoesNotMatch)
+
+			const canManage = await canManageRoomById(c.env.DB, roomId, buyerId)
+			if (canManage === null) return answer(UpdateResponse.NoItemAvailable)
+			const listed = offer.Price * n
+			const expectedTotal = request.ExpectedTotalPrice
+			if (expectedTotal !== listed && !(canManage && expectedTotal === 0)) {
+				return answer(UpdateResponse.RequestedPriceDoesNotMatch)
+			}
+			const total = canManage ? 0 : listed
+
+			// What the purchase gives, one entry per item (a mapping may repeat one). An offer
+			// that gives nothing, or names an item the room no longer defines, is not sold.
+			const quantities = new Map<string, number>()
+			for (const m of offer.ItemMappings) {
+				quantities.set(m.ItemOriginId, (quantities.get(m.ItemOriginId) ?? 0) + m.Count * n)
+			}
+			if (
+				quantities.size === 0 ||
+				!(await roomDefinesMappedItems(c.env.DB, roomId, offer.ItemMappings))
+			) {
+				return answer(UpdateResponse.NoItemAvailable)
+			}
+			const holdings = async (accountId: number) =>
+				(await getPlayerRoomInventoryItems(c.env.DB, roomId, accountId)).filter((h) =>
+					quantities.has(h.RoomInventoryItemOriginId)
+				)
+
+			if (total > 0 && currencyId !== null) {
+				if (!(await spendRoomCurrency(c.env.DB, currencyId, buyerId, total))) {
+					return answer(UpdateResponse.NotEnoughCredit)
+				}
+			} else if (total > 0) {
+				const ownerId = await getRoomOwnerId(c.env.DB, roomId)
+				if (
+					ownerId === null ||
+					!(await spendCurrency(c.env.DB, buyerId, tokens, total, startingTokens))
+				) {
+					return answer(
+						ownerId === null ? UpdateResponse.NoItemAvailable : UpdateResponse.NotEnoughCredit
+					)
+				}
+				// Seed the owner's signup grant BEFORE crediting them, as the key sale does.
+				await ensureStartingBalances(c.env.DB, ownerId, startingTokens)
+				const ownerBalance = await creditCurrency(c.env.DB, ownerId, tokens, total, startingTokens)
+				await pushBalanceUpdate(c, ownerId, tokens, ownerBalance)
+				await pushBalancePurchase(
+					c,
+					buyerId,
+					tokens,
+					-total,
+					await getBalance(c.env.DB, buyerId, tokens, startingTokens)
+				)
+			}
+
+			for (const [itemId, quantity] of quantities) {
+				await awardRoomInventoryItem(
+					c.env.DB,
+					recipientId,
+					roomId,
+					itemId,
+					quantity,
+					crypto.randomUUID()
+				)
+			}
+			return answer(UpdateResponse.OK, await holdings(recipientId))
+		}
+	)
+	// The rest of the room-economy surface the client asks for on entering a room: the
+	// offers' purchase counts and recent purchases, and the room's gift-drop shops. Nothing
+	// records these yet, so every one is empty — the client reads that as "nothing bought"
+	// or "no shop", where a 404 stalls the room load instead.
+	//
+	// The `purchaseCounts` variant is caller-scoped but deliberately unauthed: an empty
+	// list is the same answer for every caller, so there's nothing to protect until
+	// something writes here. Gate it when it starts returning real data.
 	.get(
 		'/econ/roomOffer/room/:roomId/purchaseCounts',
 		describeRoute({
@@ -6184,10 +7248,11 @@ const app = new Hono<App>({ strict: false })
 			summary: 'A room’s purchasables',
 			description:
 				'The room’s shop as one flat list: its room keys (`ItemType` 0), room consumables ' +
-				'(1) and the purchase offers of each of its currencies (3), assembled from the ' +
-				'`room_key`, `room_consumable` and `room_currency` tables. `ItemId` is a bare GUID ' +
-				'— a key’s `ReplicationId`, a consumable’s `RoomConsumableId`, an offer’s ' +
-				'`CurrencyPurchaseOfferId` — with the kind beside it as `ItemType`, not the ' +
+				'(1), the purchase offers of each of its currencies (2) and its room offers (5), ' +
+				'assembled from the `room_key`, `room_consumable`, `room_currency` and `room_offer` ' +
+				'tables. `ItemId` is a bare GUID — a key’s `ReplicationId`, a consumable’s ' +
+				'`RoomConsumableId`, a currency offer’s `CurrencyPurchaseOfferId`, a room offer’s ' +
+				'`OriginId` — with the kind beside it as `ItemType`, not the ' +
 				'`{ itemType, itemId }` struct the bulk lookup takes. `PurchaseCurrencyId` is the ' +
 				'room currency a line is charged in, or null for tokens (every currency pack). A room ' +
 				'that sells nothing is an empty array.',
@@ -6436,6 +7501,11 @@ const app = new Hono<App>({ strict: false })
 	// `{ Id, DeltaCount }` where `Id` is the consumable row id. Reduces that instance's
 	// count by DeltaCount, deleting the row once it hits zero. Scoped to the caller so
 	// they can only consume their own. Envelope mirrors the gift-consume ack.
+	//
+	// It is also how a Room Boost is spent: the 2026 client's Boost button posts this once per
+	// unit, each with a fresh GUID `RequestId` and the `RoomId` of the caller's instance, and
+	// has no other route that applies a boost. The boost is recorded in `room_boost` and
+	// announced; a retried `RequestId` changes nothing.
 	.post(
 		'/api/consumables/v1/consume',
 		describeRoute({
@@ -6444,7 +7514,14 @@ const app = new Hono<App>({ strict: false })
 			description: [
 				'Reduces the given consumable instance’s count by `DeltaCount` (default 1), deleting',
 				'the row at zero. Scoped to the caller. Pushes a ConsumableMappingRemoved socket',
-				'notification. Envelope mirrors the gift-consume ack.',
+				'notification only when the row is deleted — the client drops the whole instance on',
+				'that frame. Envelope mirrors the gift-consume ack.',
+				'',
+				'A Room Boost (`ConsumableItemDesc` `wH7shWdU0E6xpw0d60ZdtA`) is spent on the room',
+				'`RoomId` names: the units spent are recorded as a boost of that room, active for',
+				'30 days, and `RoomBoosted` / `RoomBoostCountUpdated` are pushed. A `RequestId`',
+				'already recorded spends nothing (the client retries), and a Room Boost with no',
+				'existing room is not spent at all, as it would be lost.',
 			].join(' '),
 			security: AUTHED,
 			requestBody: jsonBody(ConsumeConsumableRequest, 'The consumable id and delta'),
@@ -6456,15 +7533,47 @@ const app = new Hono<App>({ strict: false })
 		async (c) => {
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
-			const body = await c.req
-				.json<{ Id?: unknown; DeltaCount?: unknown }>()
-				.catch(() => ({}) as { Id?: unknown; DeltaCount?: unknown })
+			type ConsumeBody = { Id?: unknown; DeltaCount?: unknown; RequestId?: unknown; RoomId?: unknown }
+			const body = await c.req.json<ConsumeBody>().catch(() => ({}) as ConsumeBody)
 			const consumableId = typeof body.Id === 'number' ? body.Id : Number.NaN
 			const delta = typeof body.DeltaCount === 'number' ? body.DeltaCount : 1
+			const ok = () => c.json({ error: '', success: true, value: null })
+			if (
+				!Number.isNaN(consumableId) &&
+				delta > 0 &&
+				(await getOwnedConsumableDesc(c.env.DB, id, consumableId)) === ROOM_BOOST_DESC
+			) {
+				// A boost outside an existing room would be lost: spend nothing.
+				const roomId = typeof body.RoomId === 'number' ? body.RoomId : Number.NaN
+				// The blob alone (canManageRoomById's null is "no such room"): econ has no subrooms.
+				if (!Number.isInteger(roomId) || (await canManageRoomById(c.env.DB, roomId, id)) === null) {
+					return ok()
+				}
+				const requestId =
+					typeof body.RequestId === 'string' && body.RequestId.trim() !== ''
+						? body.RequestId.trim()
+						: crypto.randomUUID()
+				// Claimed before spending, so a retried (or doubled) request spends once.
+				const boost = { roomId, accountId: id, requestId, units: delta }
+				if (!(await claimRoomBoost(c.env.DB, boost))) return ok()
+				const consumed = await consumeConsumable(c.env.DB, id, consumableId, delta)
+				const units = consumed === null ? 0 : consumed.previousCount - consumed.remaining
+				await settleRoomBoost(c.env.DB, requestId, units)
+				if (consumed !== null && consumed.remaining === 0) {
+					await pushConsumableRemoved(c, id, consumed)
+				}
+				if (units > 0) await pushRoomBoosted(c, boost)
+				return ok()
+			}
 			if (!Number.isNaN(consumableId) && delta > 0) {
 				const consumed = await consumeConsumable(c.env.DB, id, consumableId, delta)
-				// Notify the player so their client removes/updates the item in inventory.
-				if (consumed !== null) await pushConsumableRemoved(c, id, consumed)
+				// ConsumableMappingRemoved drops the whole INSTANCE on the client, whatever `Count`
+				// it carries: sent for a partial consume (10 popcorn → 9), it showed 0 until the
+				// next reload. So it goes out only when the row is gone; a partial consume sends
+				// nothing, as the client already counts the one it just used.
+				if (consumed !== null && consumed.remaining === 0) {
+					await pushConsumableRemoved(c, id, consumed)
+				}
 			}
 			return c.json({ error: '', success: true, value: null })
 		}
@@ -7523,6 +8632,7 @@ const app = new Hono<App>({ strict: false })
 	// GAME_REWARD_DAILY_TOKEN_CAP per player per rolling 24h across every activity, and a
 	// FirstActivityOfDay claim pays them on top of the cap — credited to the balance and
 	// delivered in a second box of its own so the player sees what the tokens were for.
+	// Rec Room Plus (`rn.plus`) doubles the tokens and the cap alike.
 	.post(
 		'/api/gamerewards/v1/request',
 		describeRoute({
@@ -7537,7 +8647,9 @@ const app = new Hono<App>({ strict: false })
 				'any other claim pays XP only. A `PostGameActivity` or `PostQuestActivity` claim also',
 				'pays 250 tokens, in a box of its own, up to 1250 per player per rolling 24 hours',
 				'whatever the activity. `FirstActivityOfDay` is once per player per 24 hours, whatever',
-				'the `giftContext`, and pays 250 tokens outside that cap. The reward rides in a gift',
+				'the `giftContext`, and pays 250 tokens outside that cap. Rec Room Plus (the token’s',
+				'`rn.plus` claim) doubles every token payout and the cap: 500 a claim, 2500 a day.',
+				'The reward rides in a gift',
 				'box, so a claim and a rejected (on-cooldown) ask both answer `[]`.',
 			].join(' '),
 			security: AUTHED,
@@ -7616,18 +8728,21 @@ const app = new Hono<App>({ strict: false })
 			// order as the currency reward above: balance first, then the box that shows it.
 			let tokensGiftId: number | null = null
 			let tokensToday: number | null = null
+			// Plus doubles both the payout and the cap.
+			const tokenMultiplier = (await isSubscriber(c)) ? PLUS_GAME_REWARD_TOKEN_MULTIPLIER : 1
+			const rewardTokens = GAME_REWARD_TOKENS * tokenMultiplier
 			if (TOKEN_REWARD_TYPES.has(rewardType)) {
 				tokensToday = await claimAllowance(
 					c.env.DB,
 					id,
 					'$tokens',
-					GAME_REWARD_TOKENS,
-					GAME_REWARD_DAILY_TOKEN_CAP
+					rewardTokens,
+					GAME_REWARD_DAILY_TOKEN_CAP * tokenMultiplier
 				)
 			}
 			// FirstActivityOfDay's claim already held it to once a day: it pays without the cap.
 			if (daily || tokensToday !== null) {
-				const tokensDrop = toGameRewardTokensDrop()
+				const tokensDrop = toGameRewardTokensDrop(rewardTokens)
 				await ensureStartingBalances(c.env.DB, id, startingTokens)
 				const tokenBalance = await creditCurrency(
 					c.env.DB,
@@ -7659,7 +8774,7 @@ const app = new Hono<App>({ strict: false })
 				levelsGained: gained?.levelsGained,
 				levelXp: gained?.progression.XP,
 				giftId: rewardGiftId,
-				tokens: tokensGiftId === null ? 0 : GAME_REWARD_TOKENS,
+				tokens: tokensGiftId === null ? 0 : rewardTokens,
 				tokensToday,
 				tokensGiftId,
 			})
@@ -7743,8 +8858,8 @@ const app = new Hono<App>({ strict: false })
 				'403. A room-currency price does not.',
 				'',
 				'`Name` and `Description` are masked by the same word list as every other string a',
-				'player types. A room may list at most 10 keys — the `RoomKeyConfig.MaxKeysPerRoom`',
-				'the `api` config tells the client — and the eleventh is refused. `Price` is capped by',
+				'player types. A room may list at most 50 keys — the `RoomKeyConfig.MaxKeysPerRoom`',
+				'the `api` config tells the client — and the fifty-first is refused. `Price` is capped by',
 				'what the key is priced in: 1000 in tokens, 1000000000 in a room currency.',
 				'`PurchaseCurrencyId` absent or blank is tokens; otherwise it must be a currency of',
 				'the key’s own room, as on `updateAll`.',
@@ -8330,7 +9445,7 @@ const app = new Hono<App>({ strict: false })
 	// Subscription lookup (Rec Room Plus, the client's `CampusCard`). There is no store to
 	// buy one from: Plus is claimed on the website by proving a Discord role, and reaches
 	// this worker as the token's `rn.plus` claim. A caller carrying it reports an active
-	// Gold year; everyone else reports none. Nothing about the subscription itself is
+	// Gold year; everyone else reports none — as the null-valued envelope, not `{}`. Nothing about the subscription itself is
 	// stored, and nothing here reads the database — see `isSubscriber` and `plusSubscription`.
 	//
 	// Auth is OPTIONAL, and a missing or invalid token answers "no subscription" rather than
@@ -8347,19 +9462,21 @@ const app = new Hono<App>({ strict: false })
 				'claimed on the website by proving a qualifying role in the community Discord, and',
 				'arrives as the token’s `rn.plus` claim. A token carrying it reports an active Gold',
 				'(`Level` 0) yearly (`Period` 1) subscription on `PlatformType` -1 (All), expiring a',
-				'year from the call; every other caller gets `{}`. The `developer` role does NOT',
+				'year from the call; every other caller gets `{ Subscription: null,',
+				'PlatformAccountSubscribedPlayerId: null }`. The `developer` role does NOT',
 				'confer it. Auth is optional — a missing or invalid token reads as “not subscribed”,',
 				'not 401. The subscription itself is not persisted. It also follows the account row,',
 				'so a Plus granted on the website applies at the next call, without signing in again.',
 			].join(' '),
 			responses: {
-				200: json(SubscriptionResponse, 'The subscription, or `{}` for no subscription'),
+				200: json(SubscriptionResponse, 'The subscription, or null for no subscription'),
 			},
 		}),
 		async (c) => {
-			if (!(await isSubscriber(c))) return c.json({})
+			const none = { Subscription: null, PlatformAccountSubscribedPlayerId: null }
+			if (!(await isSubscriber(c))) return c.json(none)
 			const id = await authedId(c)
-			if (id === null) return c.json({})
+			if (id === null) return c.json(none)
 			const { readAccountFlags } = await import('./site-flags')
 			const flags = await readAccountFlags(c.env.DB, id)
 			return c.json({

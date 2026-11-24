@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, test } from 'vitest'
 import '../../auth.app'
 
 import {
+	ACCOUNT_IP_SCHEMA_DDL,
 	AUDIT_LOG_SCHEMA_DDL,
 	EMAIL_CODE_SCHEMA_DDL,
 	GAME_VERSION,
@@ -12,6 +13,7 @@ import {
 	getAccountsByDeviceId,
 	getPasswordHash,
 	hashPassword,
+	listAccountIps,
 	PRESENCE_SCHEMA_DDL,
 	RATE_LIMIT_SCHEMA_DDL,
 	ROOM_SCHEMA_DDL,
@@ -48,6 +50,7 @@ import {
 	STUDIO_CLIENT_SECRET,
 	STUDIO_DEVICE_SCHEMA_DDL,
 } from '../../studio-device'
+import { base32Decode, hotp, totpStep, TWO_FACTOR_SCHEMA_DDL } from '../../two-factor'
 
 import type { Env } from '../../context'
 
@@ -82,6 +85,8 @@ beforeAll(async () => {
 	// The Meta app secret, likewise — a Meta login is refused outright without one.
 	metaSecretId = await adminSecretsStore(env.META_APP_SECRET).create(META_APP_SECRET)
 	for (const stmt of SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	// Every address an account has been seen from — written on every grant here.
+	for (const stmt of ACCOUNT_IP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of REFRESH_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	await env.DB.prepare('CREATE TABLE site_identity_links (game_account_id INTEGER PRIMARY KEY, site_user_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL DEFAULT (unixepoch()))').run()
 	// The pending email codes (`/account/recoverpassword` issues one as a password_reset).
@@ -122,6 +127,7 @@ beforeAll(async () => {
 	// room badges from this table.
 	for (const stmt of CUSTOM_AVATAR_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of STUDIO_DEVICE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of TWO_FACTOR_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 })
 
 /**
@@ -1224,6 +1230,56 @@ describe('auth worker routes', () => {
 		const account = JSON.parse(row!.data) as { signupIp: string; lastLoginIp: string }
 		expect(account.signupIp).toBe('203.0.113.7')
 		expect(account.lastLoginIp).toBe('203.0.113.7')
+		// And the address opens the account's IP history.
+		expect(await listAccountIps(env.DB, sub)).toMatchObject([{ ip: '203.0.113.7', hits: 1 }])
+	})
+
+	// The blob keeps two addresses (signup, last login); the history keeps every one. A login
+	// from a new network ADDS a row rather than replacing the last, and a refresh — which
+	// moves neither blob field — still lands in the history, since it is the one grant that
+	// sees an address change mid-session.
+	test('POST /connect/token keeps every IP an account is seen from', async () => {
+		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 6401,
+					username: 'Roamer',
+					passwordHash: await hashPassword(LOGIN_PASSWORD),
+				})
+			)
+			.run()
+		const login = (ip?: string) =>
+			postToken(`grant_type=password&account_id=6401&password=${LOGIN_PASSWORD}`, ip)
+
+		// Same address twice: one row, counted twice.
+		const first = await login('203.0.113.70')
+		expect(first.status).toBe(200)
+		expect((await login('203.0.113.70')).status).toBe(200)
+		// A new address from a refresh.
+		const refreshed = await postToken(
+			`grant_type=refresh_token&refresh_token=${first.json.refresh_token as string}`,
+			'198.51.100.70'
+		)
+		expect(refreshed.status).toBe(200)
+		// The edge reporting no address records nothing.
+		expect(
+			(
+				await postToken(
+					`grant_type=refresh_token&refresh_token=${refreshed.json.refresh_token as string}`
+				)
+			).status
+		).toBe(200)
+
+		const history = await listAccountIps(env.DB, 6401)
+		expect(history.map(({ ip, hits }) => ({ ip, hits }))).toEqual([
+			{ ip: '198.51.100.70', hits: 1 },
+			{ ip: '203.0.113.70', hits: 2 },
+		])
+		// `lastLoginIp` is what its name says: the refresh did not move it.
+		const row = await env.DB.prepare('SELECT data FROM account WHERE account_id = ?1')
+			.bind(6401)
+			.first<{ data: string }>()
+		expect((JSON.parse(row!.data) as { lastLoginIp: string }).lastLoginIp).toBe('203.0.113.70')
 	})
 
 	test('POST /connect/token caps the accounts created from one IP', async () => {
@@ -2588,6 +2644,7 @@ describe('auth worker routes', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'GET /account/me/2fa',
 			'GET /cachedlogin/forplatformid/{platform}/{id}',
 			'GET /eac/challenge',
 			'GET /oculus/nonce',
@@ -2597,6 +2654,10 @@ describe('auth worker routes', () => {
 			'GET /role/moderator',
 			'GET /role/moderator/{id}',
 			'GET /role/screenshare/{id}',
+			'POST /account/me/2fa/disable',
+			'POST /account/me/2fa/email',
+			'POST /account/me/2fa/totp',
+			'POST /account/me/2fa/totp/confirm',
 			'POST /account/me/changepassword',
 			'POST /account/recoverpassword',
 			'POST /account/resetpassword',
@@ -2836,6 +2897,49 @@ describe('ban evasion at the token endpoint', () => {
 		expect((await login(6306, '198.51.100.31')).status).toBe(200)
 	})
 
+	// The arm reads the whole history, not just the blob's two ends: an address a banned
+	// account used ONCE, long since overwritten as its `lastLoginIp`, still refuses a signup.
+	test('a signup from an address in a banned account’s IP history is refused', async () => {
+		await account(6308, 'BannedRoamer', { signupIp: '203.0.113.32', lastLoginIp: '203.0.113.33' })
+		await env.DB.prepare(
+			`INSERT INTO account_ip (account_id, ip, first_seen, last_seen, hits)
+			 VALUES (6308, '203.0.113.34', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1)`
+		).run()
+		await banAccount(6308)
+
+		expect((await postToken('grant_type=create_account', '203.0.113.34')).status).toBe(400)
+		expect((await postToken('grant_type=create_account', '203.0.113.35')).status).toBe(200)
+	})
+
+	// The edge's `cf.country` lands beside the address; a later grant the edge couldn't place
+	// keeps the country already recorded rather than blanking it.
+	test('a grant records the country Cloudflare places the address in', async () => {
+		await account(6309, 'Traveller')
+		const loginFrom = (cf?: { country: string }) =>
+			exports.default.fetch(`${ORIGIN}/connect/token`, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/x-www-form-urlencoded',
+					'CF-Connecting-IP': '203.0.113.36',
+				},
+				body: `account_id=6309&password=${LOGIN_PASSWORD}`,
+				...(cf ? { cf } : {}),
+			})
+		const country = async () =>
+			(
+				await env.DB.prepare(
+					"SELECT country FROM account_ip WHERE account_id = 6309 AND ip = '203.0.113.36'"
+				).first<{ country: string | null }>()
+			)?.country
+
+		expect((await loginFrom({ country: 'DE' })).status).toBe(200)
+		expect(await country()).toBe('DE')
+		expect((await loginFrom({ country: 'XX' })).status).toBe(200)
+		expect(await country()).toBe('DE')
+		expect((await loginFrom({ country: 'FR' })).status).toBe(200)
+		expect(await country()).toBe('FR')
+	})
+
 	test('an unrelated account signs in normally', async () => {
 		await account(6307, 'Unrelated', { signupIp: '198.51.100.7' })
 		await banAccount(6307 + 1000) // a ban on somebody else entirely
@@ -2931,7 +3035,7 @@ describe('staff login audit', () => {
 			.run()
 
 	test('a login by an isModerator account is recorded, with the context of the sign-in', async () => {
-		await seedAccount(9601, { username: 'ModPlayer', isModerator: true })
+		await seedAccount(9601, { username: 'AuditModPlayer', isModerator: true })
 		const res = await postToken(
 			`grant_type=password&account_id=9601&password=${LOGIN_PASSWORD}` +
 				'&device_id=dev-mod&device_class=2&ver=20230414',
@@ -2947,7 +3051,7 @@ describe('staff login audit', () => {
 			ip: '203.0.113.9',
 			roles: ['moderator'],
 			grantType: 'password',
-			username: 'ModPlayer',
+			username: 'AuditModPlayer',
 			deviceId: 'dev-mod',
 			deviceClass: 2,
 			version: '20230414',
@@ -3152,5 +3256,170 @@ describe('identity_assertion grant', () => {
 		// Signing IN from that network is untouched: the cap is on creation.
 		const existing = await redeem(await assertionFor('700000000000009500'), ip)
 		expect(existing.status).toBe(200)
+	})
+})
+
+describe('two-factor sign-in', () => {
+	/** POST a form to an auth-gated route as `token`. */
+	const authedForm = (path: string, token: string, body = '') =>
+		exports.default.fetch(`${ORIGIN}${path}`, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/x-www-form-urlencoded',
+				Authorization: `Bearer ${token}`,
+			},
+			body,
+		})
+
+	const login = (username: string, extra = '') =>
+		postToken(
+			`grant_type=password&username=${username}&password=${LOGIN_PASSWORD}&login_context=ctx-${username}${extra}`
+		)
+
+	/** The code an authenticator would show `offset` steps from now. */
+	const totpCode = (secret: string, offset = 0) => hotp(base32Decode(secret)!, totpStep() + offset)
+
+	/** A fresh password account with an authenticator turned on; returns the secret. */
+	async function withTotp(id: number, username: string): Promise<string> {
+		await seedAccount(id, username)
+		const token = await accessTokenFor(
+			`grant_type=password&username=${username}&password=${LOGIN_PASSWORD}`
+		)
+		const setup = await authedForm('/account/me/2fa/totp', token)
+		expect(setup.status).toBe(200)
+		const { secret, uri } = (await setup.json()) as { secret: string; uri: string }
+		expect(uri).toMatch(/^otpauth:\/\/totp\//)
+		const confirm = await authedForm(
+			'/account/me/2fa/totp/confirm',
+			token,
+			`password=${LOGIN_PASSWORD}&code=${await totpCode(secret)}`
+		)
+		expect(await confirm.json()).toEqual({ success: true })
+		return secret
+	}
+
+	test('TOTP matches the RFC 6238 SHA-1 test vectors', async () => {
+		// Appendix B: key "12345678901234567890", 8-digit codes; ours are the low 6 digits.
+		const key = new TextEncoder().encode('12345678901234567890')
+		expect(await hotp(key, totpStep(59_000))).toBe('287082')
+		expect(await hotp(key, totpStep(1_111_111_109_000))).toBe('081804')
+		expect(await hotp(key, totpStep(20_000_000_000_000))).toBe('353130')
+	})
+
+	test('an account with no second factor signs in without a challenge', async () => {
+		await seedAccount(9100, 'NoTwoFactor')
+		const res = await login('NoTwoFactor')
+		expect(res.status).toBe(200)
+		expect(typeof res.json.access_token).toBe('string')
+	})
+
+	test('an authenticator holds the password grant until a valid 2fa_code is posted', async () => {
+		const secret = await withTotp(9101, 'TotpPlayer')
+
+		const first = await login('TotpPlayer')
+		expect(first.status).toBe(400)
+		expect(first.json.error).toBe('continue_2fa')
+		expect(first.json.access_token).toBeUndefined()
+
+		const wrong = await login('TotpPlayer', '&2fa_code=000000')
+		expect(wrong.json.error).toBe('invalid 2fa_code')
+
+		// The confirming code spent the current step, so the next one is what signs in.
+		const code = await totpCode(secret, 1)
+		const ok = await login('TotpPlayer', `&2fa_code=${code}`)
+		expect(ok.status).toBe(200)
+		expect(decodePayload(ok.json.access_token as string).sub).toBe('9101')
+
+		// A code is never accepted twice.
+		const replay = await login('TotpPlayer', `&2fa_code=${code}`)
+		expect(replay.json.error).toBe('invalid 2fa_code')
+	})
+
+	test('a wrong password is still a wrong password, with or without a code', async () => {
+		const secret = await withTotp(9102, 'TotpWrongPass')
+		const res = await postToken(
+			`grant_type=password&username=TotpWrongPass&password=nope&2fa_code=${await totpCode(secret, 1)}`
+		)
+		expect(res.json.error).toBe('invalid_grant')
+		expect(res.json.error_description).toBe('invalid account_id or password')
+	})
+
+	test('guesses against one pending sign-in are capped', async () => {
+		const secret = await withTotp(9103, 'TotpCapped')
+		for (let i = 0; i < 5; i++) {
+			expect((await login('TotpCapped', '&2fa_code=000000')).json.error).toBe('invalid 2fa_code')
+		}
+		// Past the cap even the right code is refused, unchecked.
+		const res = await login('TotpCapped', `&2fa_code=${await totpCode(secret, 1)}`)
+		expect(res.json.error).toBe('invalid 2fa_code')
+	})
+
+	test('emailed codes: security_code required, then the mailed code signs in', async () => {
+		await seedAccount(9110, 'EmailPlayer')
+		await updateAccount(env.DB, 9110, { email: 'email2fa@example.com' })
+		const token = await accessTokenFor(
+			`grant_type=password&username=EmailPlayer&password=${LOGIN_PASSWORD}`
+		)
+		const on = await authedForm('/account/me/2fa/email', token, `password=${LOGIN_PASSWORD}`)
+		expect(await on.json()).toEqual({ success: true })
+
+		const first = await login('EmailPlayer')
+		expect(first.json.error).toBe('security_code required')
+		const pending = () =>
+			env.DB.prepare(
+				"SELECT code_hash AS codeHash FROM email_code WHERE account_id = 9110 AND purpose = 'login'"
+			).first<{ codeHash: string | null }>()
+		expect((await pending())?.codeHash).toBeTruthy()
+
+		// A wrong guess spends the code and a fresh one is mailed straight away.
+		const before = (await pending())!.codeHash
+		const wrong = await login('EmailPlayer', '&security_code=000000')
+		expect(wrong.json.error).toBe('invalid security_code')
+		const after = (await pending())!.codeHash
+		expect(after).toBeTruthy()
+		expect(after).not.toBe(before)
+
+		// Plant a known code (only its hash is stored; the mail goes to the local log).
+		await env.DB.prepare(
+			"UPDATE email_code SET code_hash = ?1 WHERE account_id = 9110 AND purpose = 'login'"
+		)
+			.bind(await hashPassword('123456'))
+			.run()
+		const ok = await login('EmailPlayer', '&security_code=123456')
+		expect(ok.status).toBe(200)
+		expect(typeof ok.json.access_token).toBe('string')
+	})
+
+	test('email two-factor needs an address on the account', async () => {
+		await seedAccount(9111, 'NoAddress')
+		const token = await accessTokenFor(
+			`grant_type=password&username=NoAddress&password=${LOGIN_PASSWORD}`
+		)
+		const res = await authedForm('/account/me/2fa/email', token, `password=${LOGIN_PASSWORD}`)
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { success: boolean }).success).toBe(false)
+	})
+
+	test('turning it off needs the password and a current code', async () => {
+		const secret = await withTotp(9120, 'TotpOff')
+		const token = (await login('TotpOff', `&2fa_code=${await totpCode(secret, 1)}`)).json
+			.access_token as string
+
+		const noCode = await authedForm('/account/me/2fa/disable', token, `password=${LOGIN_PASSWORD}`)
+		expect(noCode.status).toBe(400)
+		const badPass = await authedForm(
+			'/account/me/2fa/disable',
+			token,
+			`password=nope&code=${await totpCode(secret)}`
+		)
+		expect(badPass.status).toBe(400)
+
+		const off = await authedForm(
+			'/account/me/2fa/disable',
+			token,
+			`password=${LOGIN_PASSWORD}&code=${await totpCode(secret)}`
+		)
+		expect(await off.json()).toEqual({ success: true })
+		expect((await login('TotpOff')).status).toBe(200)
 	})
 })

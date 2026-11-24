@@ -14,11 +14,13 @@ import {
 	getOwnedInventionIds,
 	getPendingGifts,
 	getProgression,
+	getRoomBoostCount,
 	INVENTORY_INVENTION_SCHEMA_DDL,
 	OUTFIT_SCHEMA_DDL,
 	PRESENCE_SCHEMA_DDL,
 	PROGRESSION_SCHEMA_DDL,
 	RECEIVED_GIFT_SCHEMA_DDL,
+	ROOM_BOOST_DESC,
 	ROOM_SCHEMA_DDL,
 	setPresence,
 	updateAccount,
@@ -137,7 +139,9 @@ import {
 	ROOM_BALANCE_SCHEMA_DDL,
 	ROOM_CURRENCY_SCHEMA_DDL,
 } from '../../room-currency-db'
+import { ROOM_INVENTORY_ITEM_SCHEMA_DDL } from '../../room-inventory-item-db'
 import { createRoomKey, ROOM_KEY_SCHEMA_DDL } from '../../room-key-db'
+import { ROOM_OFFER_SCHEMA_DDL } from '../../room-offer-db'
 import { WISHLIST_SCHEMA_DDL } from '../../wishlist-db'
 
 import type { CatalogLoadRow, CatalogRow, CatalogValue, StoreListing } from '../../catalog-db'
@@ -246,6 +250,8 @@ beforeAll(async () => {
 	for (const stmt of ROOM_CONSUMABLE_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of ROOM_INVENTORY_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of ROOM_KEY_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of ROOM_INVENTORY_ITEM_SCHEMA_DDL) await env.DB.prepare(stmt).run()
+	for (const stmt of ROOM_OFFER_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	for (const stmt of WISHLIST_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// The platform link table (owned by `auth`) — the Discord supporter gift reads the roles
 	// `www` records on each Discord link.
@@ -3348,17 +3354,17 @@ describe('econ endpoints', () => {
 			await env.DB.prepare('DELETE FROM room_key').run()
 		})
 
-		test('POST create refuses the eleventh key in a room', async () => {
-			// MaxKeysPerRoom is 10 (apps/api/static/api-config-v2.json). Fill up to it…
-			while ((await keysOf(2511)).length < 10) {
+		test('POST create refuses the fifty-first key in a room', async () => {
+			// MaxKeysPerRoom is 50 (apps/api/static/api-config-v2.json). Fill up to it…
+			while ((await keysOf(2511)).length < 50) {
 				const res = await create({ ...body, Name: 'filler' }, await plusBearer('1'))
 				expect((await envOf(res)).Status).toBe(0)
 			}
-			// …and the next is refused, leaving the room at ten.
+			// …and the next is refused, leaving the room at fifty.
 			const res = await create({ ...body, Name: 'one too many' }, await plusBearer('1'))
 			expect(res.status).toBe(200)
 			expect(await envOf(res)).toEqual({ Status: 1, RoomKey: null })
-			expect((await keysOf(2511)).length).toBe(10)
+			expect((await keysOf(2511)).length).toBe(50)
 			await env.DB.prepare('DELETE FROM room_key').run()
 		})
 
@@ -3979,9 +3985,6 @@ describe('econ endpoints', () => {
 	// registered — an unregistered one 404s and stalls the room load.
 	test('the room-economy endpoints all return []', async () => {
 		for (const path of [
-			'/econ/roomInventory/room/92',
-			'/econ/roomInventory/room/92/player',
-			'/econ/roomInventoryItemTags/room/92',
 			'/econ/roomOffer/room/92',
 			'/econ/roomOffer/room/92/purchaseCounts',
 			'/econ/roomGiftDropShops/room/92',
@@ -3990,6 +3993,893 @@ describe('econ endpoints', () => {
 			expect(res.status, path).toBe(200)
 			expect(await res.json(), path).toEqual([])
 		}
+	})
+
+	// Room inventory items. Room 2511 is account 1's, with 2 as co-owner.
+	test('room inventory items: create, list, tags and the caller’s holdings', async () => {
+		const base = '/econ/roomInventory/room'
+		const get = async (path: string, sub?: string) =>
+			exports.default.fetch(`${ORIGIN}${path}`, {
+				headers: sub === undefined ? {} : await bearer(sub),
+			})
+		const post = async (roomId: number | string, payload: unknown, sub = '1') =>
+			exports.default.fetch(`${ORIGIN}${base}/${roomId}`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(await bearer(sub)) },
+				body: JSON.stringify(payload),
+			})
+		const FAILED = {
+			Value: null,
+			Success: false,
+			Error: 'Failed to save inventory item',
+			error_id: null,
+		}
+
+		// Every list is `[]` when empty — an unknown room and a non-numeric id included.
+		for (const path of [
+			`${base}/2511`,
+			`${base}/999999`,
+			`${base}/nope`,
+			'/econ/roomInventoryItemTags/room/2511',
+			'/econ/roomInventoryItemTags/room/nope',
+		]) {
+			const res = await get(path)
+			expect(res.status, path).toBe(200)
+			expect(await res.json(), path).toEqual([])
+		}
+		expect((await get(`${base}/2511/player`)).status).toBe(401)
+		expect(await (await get(`${base}/2511/player`, '1')).json()).toEqual([])
+		expect(await (await get(`${base}/nope/player`, '1')).json()).toEqual([])
+
+		// The gates: no token, not a manager, an unknown room, an unusable body.
+		const sword = {
+			Name: 'Sword',
+			Description: 'Pointy',
+			ImageName: 'sword.png',
+			Properties: '{"damage":5}',
+			TagIds: [424242],
+			NewTags: [
+				{ Name: 'weapon', Properties: '{"slot":1}' },
+				{ Name: 'weapon', Properties: null },
+			],
+			IconShape: 3,
+			IconColor: -65536,
+		}
+		expect(
+			(await exports.default.fetch(`${ORIGIN}${base}/2511`, { method: 'POST', body: '{}' })).status
+		).toBe(401)
+		expect((await post(2511, sword, '3')).status).toBe(403)
+		expect(await (await post(999999, sword)).json()).toEqual(FAILED)
+		expect(await (await post(2511, { ...sword, Name: ' ' })).json()).toEqual(FAILED)
+		expect(await (await post(2511, { ...sword, OriginId: 'not-a-guid' })).json()).toEqual(FAILED)
+
+		// A create: the envelope around the 12-key DTO, in the client's key order. The unknown
+		// tag id is dropped and the new tag (named twice, made once) is attached.
+		const created = (await (await post(2511, sword)).json()) as {
+			Value: Record<string, unknown> & { OriginId: string; TagIds: number[]; CreatedAt: string }
+			Success: boolean
+			Error: null
+			error_id: null
+		}
+		expect(Object.keys(created)).toEqual(['Value', 'Success', 'Error', 'error_id'])
+		expect(created).toMatchObject({ Success: true, Error: null, error_id: null })
+		const item = created.Value
+		expect(Object.keys(item)).toEqual([
+			'OriginId',
+			'RoomId',
+			'Name',
+			'Description',
+			'ImageName',
+			'CreatedAt',
+			'ModifiedAt',
+			'Properties',
+			'TagIds',
+			'NewTags',
+			'IconShape',
+			'IconColor',
+		])
+		expect(item.OriginId).toMatch(/^[0-9a-f-]{36}$/)
+		expect(item.TagIds).toHaveLength(1)
+		const tagId = item.TagIds[0]
+		expect(item).toMatchObject({
+			RoomId: 2511,
+			Name: 'Sword',
+			Description: 'Pointy',
+			ImageName: 'sword.png',
+			Properties: '{"damage":5}',
+			NewTags: [{ TagId: tagId, Name: 'weapon', Properties: '{"slot":1}' }],
+			IconShape: 3,
+			IconColor: -65536,
+		})
+
+		// The lists now serve it; `NewTags` is `[]` on a read.
+		expect(await (await get(`${base}/2511`)).json()).toEqual([{ ...item, NewTags: [] }])
+		expect(await (await get('/econ/roomInventoryItemTags/room/2511')).json()).toEqual([
+			{ TagId: tagId, Name: 'weapon', Properties: '{"slot":1}' },
+		])
+
+		// A co-owner may write too. Naming the existing id REPLACES it, keeping `CreatedAt`;
+		// an all-zero id mints a fresh one; a NewTag naming an existing tag resolves to it.
+		const replaced = (
+			(await (
+				await post(2511, { OriginId: item.OriginId, Name: 'Axe', TagIds: [tagId] }, '2')
+			).json()) as { Value: Record<string, unknown> }
+		).Value
+		expect(replaced).toMatchObject({
+			OriginId: item.OriginId,
+			Name: 'Axe',
+			Description: '',
+			ImageName: null,
+			Properties: null,
+			TagIds: [tagId],
+			NewTags: [],
+			IconShape: 0,
+			IconColor: 0,
+			CreatedAt: item.CreatedAt,
+		})
+		const second = (
+			(await (
+				await post(2511, {
+					OriginId: '00000000-0000-0000-0000-000000000000',
+					Name: 'Shield',
+					NewTags: [{ Name: 'weapon' }],
+				})
+			).json()) as { Value: { OriginId: string; TagIds: number[] } }
+		).Value
+		expect(second.OriginId).not.toBe(item.OriginId)
+		expect(second.OriginId).not.toBe('00000000-0000-0000-0000-000000000000')
+		expect(second.TagIds).toEqual([tagId])
+		expect(await (await get(`${base}/2511`)).json()).toHaveLength(2)
+
+		// The update MERGES: a key the body carries is replaced, the rest is kept.
+		const put = async (roomId: number, originId: string, payload: unknown, sub = '1') =>
+			exports.default.fetch(`${ORIGIN}/econ/roomInventory/items/${roomId}/${originId}`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json', ...(await bearer(sub)) },
+				body: JSON.stringify(payload),
+			})
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/econ/roomInventory/items/2511/${item.OriginId}`, {
+					method: 'PUT',
+					body: '{}',
+				})
+			).status
+		).toBe(401)
+		expect((await put(2511, item.OriginId, { Name: 'x' }, '3')).status).toBe(403)
+		expect(await (await put(2511, crypto.randomUUID(), { Name: 'x' })).json()).toEqual(FAILED)
+		expect(await (await put(2511, item.OriginId, { Name: '' })).json()).toEqual(FAILED)
+		const updated = (await (
+			await put(
+				2511,
+				item.OriginId,
+				{
+					Description: 'Choppy',
+					Properties: '{"damage":9}',
+					IconShape: 7,
+					NewTags: [{ Name: 'heavy', Properties: null }],
+				},
+				'2'
+			)
+		).json()) as { Value: { TagIds: number[]; ModifiedAt: string }; Success: boolean }
+		expect(Object.keys(updated)).toEqual(['Value', 'Success', 'Error', 'error_id'])
+		expect(updated.Value.TagIds).toHaveLength(2)
+		const heavyId = updated.Value.TagIds[1]
+		expect(updated).toMatchObject({
+			Success: true,
+			Error: null,
+			error_id: null,
+			Value: {
+				OriginId: item.OriginId,
+				RoomId: 2511,
+				Name: 'Axe',
+				Description: 'Choppy',
+				ImageName: null,
+				Properties: '{"damage":9}',
+				TagIds: [tagId, heavyId],
+				NewTags: [{ TagId: heavyId, Name: 'heavy', Properties: null }],
+				IconShape: 7,
+				IconColor: 0,
+				CreatedAt: item.CreatedAt,
+			},
+		})
+		// An explicit `TagIds` replaces the list; an explicit null clears a nullable field.
+		expect(
+			await (await put(2511, item.OriginId, { TagIds: [heavyId], Properties: null })).json()
+		).toMatchObject({ Value: { Name: 'Axe', TagIds: [heavyId], Properties: null } })
+
+		// An id that lives in another room is refused rather than moved or overwritten.
+		expect(
+			await (await put(2511, '11111111-1111-1111-1111-111111111112', { Name: 'x' })).json()
+		).toEqual(FAILED)
+		await env.DB.prepare(
+			`INSERT INTO room_inventory_item (origin_id, room_id, name, description, created_at, modified_at)
+			 VALUES ('11111111-1111-1111-1111-111111111111', 77, 'theirs', '', 'x', 'x')`
+		).run()
+		expect(
+			await (
+				await post(2511, { OriginId: '11111111-1111-1111-1111-111111111111', Name: 'mine' })
+			).json()
+		).toEqual(FAILED)
+
+		// Holdings: the caller's rows for THIS room only, with the room joined in.
+		const code = crypto.randomUUID()
+		const hold = (accountId: number, originId: string) =>
+			env.DB.prepare(
+				`INSERT INTO room_inventory_item_player
+				   (account_id, origin_id, count, concurrency_code, created_at, modified_at)
+				 VALUES (?1, ?2, 4, ?3, '2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`
+			)
+				.bind(accountId, originId, code)
+				.run()
+		await hold(1, item.OriginId)
+		await hold(1, '11111111-1111-1111-1111-111111111111')
+		await hold(2, second.OriginId)
+		expect(await (await get(`${base}/2511/player`, '1')).json()).toEqual([
+			{
+				RoomId: 2511,
+				RoomInventoryItemOriginId: item.OriginId,
+				Count: 4,
+				ConcurrencyCode: code,
+				CreatedAt: '2026-01-01T00:00:00.000Z',
+				ModifiedAt: '2026-01-02T00:00:00.000Z',
+			},
+		])
+		expect(await (await get(`${base}/2511/player`, '3')).json()).toEqual([])
+
+		// The award: bare array in, bare array out, one result per entry in order. It gives
+		// the CALLER the items; `Count` is the resulting total and the new code is stored.
+		const award = async (payload: unknown, sub = '3') =>
+			exports.default.fetch(`${ORIGIN}/econ/roomInventory/v2/award`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(await bearer(sub)) },
+				body: JSON.stringify(payload),
+			})
+		const entry = (originId: string, quantity: unknown, code: string | null, roomId = 2511) => ({
+			RoomId: roomId,
+			RoomInventoryItemOriginId: originId,
+			Quantity: quantity,
+			ConcurrencyCodes: { CurrentConcurrencyCode: null, NewConcurrencyCode: code },
+		})
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/econ/roomInventory/v2/award`, {
+					method: 'POST',
+					body: '[]',
+				})
+			).status
+		).toBe(401)
+		expect(await (await award({ nope: true })).json()).toEqual([])
+		expect(await (await award([])).json()).toEqual([])
+
+		const REFUSED = { Result: 1, PlayerRoomInventoryItem: null }
+		const code1 = crypto.randomUUID()
+		const code2 = crypto.randomUUID()
+		const awarded = (await (
+			await award([
+				entry(second.OriginId.toUpperCase(), 2, code1),
+				entry(crypto.randomUUID(), 1, code1),
+				// The right item named under the wrong room is not this room's item.
+				entry(second.OriginId, 1, code1, 77),
+				entry(second.OriginId, 1.5, code1),
+				entry(second.OriginId, 1, code2),
+			])
+		).json()) as Array<{
+			Result: number
+			PlayerRoomInventoryItem: Record<string, unknown> & { CreatedAt: string }
+		}>
+		expect(awarded).toHaveLength(5)
+		expect(Object.keys(awarded[0])).toEqual(['Result', 'PlayerRoomInventoryItem'])
+		expect(Object.keys(awarded[0].PlayerRoomInventoryItem)).toEqual([
+			'RoomId',
+			'RoomInventoryItemOriginId',
+			'Count',
+			'ConcurrencyCode',
+			'CreatedAt',
+			'ModifiedAt',
+		])
+		expect(awarded[0]).toMatchObject({
+			Result: 0,
+			PlayerRoomInventoryItem: {
+				RoomId: 2511,
+				RoomInventoryItemOriginId: second.OriginId,
+				Count: 2,
+				ConcurrencyCode: code1,
+			},
+		})
+		expect(awarded.slice(1, 4)).toEqual([REFUSED, REFUSED, REFUSED])
+		expect(awarded[4]).toMatchObject({
+			Result: 0,
+			PlayerRoomInventoryItem: {
+				Count: 3,
+				ConcurrencyCode: code2,
+				CreatedAt: awarded[0].PlayerRoomInventoryItem.CreatedAt,
+			},
+		})
+		// The holdings read serves the same row; a negative quantity floors at zero, and an
+		// entry naming no new code still gets a GUID.
+		expect(await (await get(`${base}/2511/player`, '3')).json()).toEqual([
+			awarded[4].PlayerRoomInventoryItem,
+		])
+		expect(await (await award([entry(second.OriginId, -10, null)])).json()).toMatchObject([
+			{
+				Result: 0,
+				PlayerRoomInventoryItem: {
+					Count: 0,
+					ConcurrencyCode: expect.stringMatching(/^[0-9a-f-]{36}$/),
+				},
+			},
+		])
+		await env.DB.prepare('DELETE FROM room_inventory_item_player WHERE account_id = 3').run()
+
+		// The delete: the status envelope with NO `Value` key. It takes the holdings with it,
+		// leaves the tags, and cannot reach another room's item through this room's gate.
+		const del = async (roomId: number, originId: string, sub?: string) =>
+			exports.default.fetch(`${ORIGIN}/econ/roomInventory/items/${roomId}/${originId}`, {
+				method: 'DELETE',
+				headers: sub === undefined ? {} : await bearer(sub),
+			})
+		const DELETED = { Success: true, Error: null, error_id: null }
+		expect((await del(2511, item.OriginId)).status).toBe(401)
+		expect((await del(2511, item.OriginId, '3')).status).toBe(403)
+		expect(await (await del(999999, item.OriginId, '1')).json()).toEqual({
+			Success: false,
+			Error: 'Failed to delete inventory item',
+			error_id: null,
+		})
+		const deleted = await (await del(2511, item.OriginId.toUpperCase(), '2')).json()
+		expect(deleted).toEqual(DELETED)
+		expect(Object.keys(deleted as object)).toEqual(['Success', 'Error', 'error_id'])
+		// Again is still a success; another room's item survives.
+		expect(await (await del(2511, item.OriginId, '1')).json()).toEqual(DELETED)
+		expect(await (await del(2511, '11111111-1111-1111-1111-111111111111', '1')).json()).toEqual(
+			DELETED
+		)
+		expect(
+			((await (await get(`${base}/2511`)).json()) as Array<{ OriginId: string }>).map(
+				(i) => i.OriginId
+			)
+		).toEqual([second.OriginId])
+		expect(await (await get(`${base}/2511/player`, '1')).json()).toEqual([])
+		expect(
+			await env.DB.prepare(
+				'SELECT account_id, origin_id FROM room_inventory_item_player ORDER BY account_id'
+			).all()
+		).toMatchObject({
+			results: [
+				{ account_id: 1, origin_id: '11111111-1111-1111-1111-111111111111' },
+				{ account_id: 2, origin_id: second.OriginId },
+			],
+		})
+		expect(
+			await env.DB.prepare(
+				`SELECT COUNT(*) AS n FROM room_inventory_item WHERE origin_id = '11111111-1111-1111-1111-111111111111'`
+			).first()
+		).toEqual({ n: 1 })
+		expect(await (await get('/econ/roomInventoryItemTags/room/2511')).json()).toHaveLength(2)
+
+		await env.DB.prepare('DELETE FROM room_inventory_item').run()
+		await env.DB.prepare('DELETE FROM room_inventory_item_tag').run()
+		await env.DB.prepare('DELETE FROM room_inventory_item_player').run()
+	})
+
+	// Room offers: a price and the room's inventory items it gives. Room 2511 is account 1's,
+	// with 2 as co-owner. The body, the envelope and the 18-key RoomOfferDTO are the live client's.
+	test('room offers: create an offer selling the room’s inventory items', async () => {
+		const post = async (roomId: number | string, payload: unknown, sub = '1') =>
+			exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/${roomId}`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(await bearer(sub)) },
+				body: JSON.stringify(payload),
+			})
+		const FAILED = {
+			Value: null,
+			Success: false,
+			Error: 'Failed to save room offer',
+			error_id: null,
+		}
+
+		// Two items the room defines, and one another room does.
+		const define = async (name: string) =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/econ/roomInventory/room/2511`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+						body: JSON.stringify({ Name: name }),
+					})
+				).json()) as { Value: { OriginId: string } }
+			).Value.OriginId
+		const [gem, coin] = [await define('Gem'), await define('Coin')]
+		const elsewhere = '22222222-2222-2222-2222-222222222222'
+		await env.DB.prepare(
+			`INSERT INTO room_inventory_item (origin_id, room_id, name, description, created_at, modified_at)
+			 VALUES (?1, 9999, 'Elsewhere', '', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+		)
+			.bind(elsewhere)
+			.run()
+
+		// The live client's body, mapped onto this room's items (one in upper case).
+		const offer = {
+			Name: 'faca8fae',
+			Description: 'Unknown',
+			ImageName: null,
+			Price: 1,
+			HasDynamicPrice: false,
+			MinimumDynamicPrice: null,
+			MaximumDynamicPrice: null,
+			MaxNumPurchasesPerPlayer: null,
+			MaxCountPerPurchase: 1,
+			ItemMappings: [
+				{ ItemType: 1, ItemOriginId: gem.toUpperCase(), Count: 1 },
+				{ ItemType: 1, ItemOriginId: coin, Count: 3 },
+			],
+			PriceUnitId: null,
+			OriginId: null,
+			AllowRename: false,
+			Visibility: 0,
+			IsGiftable: true,
+		}
+
+		// The gates: no token, not a manager, an unknown room, unusable bodies.
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`, {
+					method: 'POST',
+					body: '{}',
+				})
+			).status
+		).toBe(401)
+		expect((await post(2511, offer, '3')).status).toBe(403)
+		expect(await (await post(999999, offer)).json()).toEqual(FAILED)
+		for (const bad of [
+			{ ...offer, Name: ' ' },
+			// 41 characters of name, 181 of description — counted in characters, so 41 emoji
+			// (82 UTF-16 units) is over and 40 of them is not.
+			{ ...offer, Name: 'n'.repeat(41) },
+			{ ...offer, Name: '🎁'.repeat(41) },
+			{ ...offer, Description: 'd'.repeat(181) },
+			{ ...offer, ItemMappings: 'none' },
+			{ ...offer, Price: -1 },
+			{ ...offer, Price: 1.5 },
+			{ ...offer, MaxCountPerPurchase: 0 },
+			{ ...offer, MaxNumPurchasesPerPlayer: 0 },
+			{ ...offer, ItemMappings: [{ ItemType: 2, ItemOriginId: gem, Count: 1 }] },
+			{ ...offer, ItemMappings: [{ ItemType: 1, ItemOriginId: gem, Count: 0 }] },
+			{ ...offer, ItemMappings: [{ ItemType: 1, ItemOriginId: 'nope', Count: 1 }] },
+			// Another room's item, and one nothing defines.
+			{ ...offer, ItemMappings: [{ ItemType: 1, ItemOriginId: elsewhere, Count: 1 }] },
+			{
+				...offer,
+				ItemMappings: [
+					{ ItemType: 1, ItemOriginId: '33333333-3333-3333-3333-333333333333', Count: 1 },
+				],
+			},
+			{ ...offer, OriginId: 'not-a-guid' },
+		]) {
+			expect(await (await post(2511, bad)).json(), JSON.stringify(bad)).toEqual(FAILED)
+		}
+		expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM room_offer').first()).toEqual({ n: 0 })
+
+		// A create, by the co-owner: an id is minted, the mappings name the items in lower case.
+		const created = (await (await post(2511, offer, '2')).json()) as {
+			Value: Record<string, unknown> & { OriginId: string; CreatedAt: string }
+			Success: boolean
+		}
+		expect(created).toMatchObject({ Success: true, Error: null, error_id: null })
+		expect(created.Value).toMatchObject({
+			RoomId: 2511,
+			Name: 'faca8fae',
+			Description: 'Unknown',
+			ImageName: null,
+			Price: 1,
+			HasDynamicPrice: false,
+			MinimumDynamicPrice: null,
+			MaximumDynamicPrice: null,
+			MaxNumPurchasesPerPlayer: null,
+			MaxCountPerPurchase: 1,
+			ItemMappings: [
+				{ ItemType: 1, ItemOriginId: gem, Count: 1 },
+				{ ItemType: 1, ItemOriginId: coin, Count: 3 },
+			],
+			PriceUnitOriginId: null,
+			Version: 1,
+			Visibility: 0,
+			IsGiftable: true,
+		})
+		expect(created.Value.OriginId).toMatch(/^[0-9a-f-]{36}$/)
+		// The DTO is the client's, not the request's: its 18 keys in its formatter's order, with
+		// no `AllowRename` and the price unit as `PriceUnitOriginId`.
+		expect(Object.keys(created.Value)).toEqual([
+			'OriginId',
+			'RoomId',
+			'Name',
+			'Description',
+			'ImageName',
+			'Price',
+			'IsGiftable',
+			'Visibility',
+			'HasDynamicPrice',
+			'MinimumDynamicPrice',
+			'MaximumDynamicPrice',
+			'PriceUnitOriginId',
+			'Version',
+			'MaxNumPurchasesPerPlayer',
+			'MaxCountPerPurchase',
+			'ItemMappings',
+			'CreatedAt',
+			'ModifiedAt',
+		])
+
+		// Naming that id again replaces the offer and keeps its CreatedAt.
+		const replaced = (await (
+			await post(2511, {
+				...offer,
+				OriginId: created.Value.OriginId,
+				Price: 25,
+				MaxNumPurchasesPerPlayer: 2,
+			})
+		).json()) as { Value: Record<string, unknown> }
+		expect(replaced.Value).toMatchObject({
+			OriginId: created.Value.OriginId,
+			Price: 25,
+			MaxNumPurchasesPerPlayer: 2,
+			Version: 2,
+			CreatedAt: created.Value.CreatedAt,
+		})
+		expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM room_offer').first()).toEqual({ n: 1 })
+
+		// The list read: public, a bare array of exactly what the create answered. Unknown and
+		// non-numeric rooms are `[]`.
+		expect(
+			await (await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`)).json()
+		).toEqual([replaced.Value])
+		for (const roomId of ['999999', 'nope']) {
+			expect(
+				await (await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/${roomId}`)).json()
+			).toEqual([])
+		}
+
+		// An offer may be saved with no items — an empty list, a null one, or none at all — and
+		// right at the limits: 40 characters of name (emoji count as one), 180 of description.
+		for (const empty of [
+			{ ...offer, ItemMappings: [], Name: 'n'.repeat(40), Description: 'd'.repeat(180) },
+			{ ...offer, ItemMappings: null, Name: '🎁'.repeat(40) },
+			(({ ItemMappings: _, ...rest }) => rest)(offer),
+		]) {
+			const saved = (await (await post(2511, empty)).json()) as {
+				Success: boolean
+				Value: { Name: string; Description: string; ItemMappings: unknown[] }
+			}
+			expect(saved.Success, JSON.stringify(empty)).toBe(true)
+			expect(saved.Value.ItemMappings).toEqual([])
+			expect(saved.Value.Name).toBe(empty.Name)
+			expect(saved.Value.Description).toBe(empty.Description)
+		}
+		await env.DB.prepare('DELETE FROM room_offer WHERE origin_id != ?1')
+			.bind(created.Value.OriginId)
+			.run()
+
+		// Another room's offer id is refused rather than moved.
+		await env.DB.prepare(`UPDATE room_offer SET room_id = 9999 WHERE origin_id = ?1`)
+			.bind(created.Value.OriginId)
+			.run()
+		expect(await (await post(2511, { ...offer, OriginId: created.Value.OriginId })).json()).toEqual(
+			FAILED
+		)
+
+		await env.DB.prepare('DELETE FROM room_offer').run()
+		await env.DB.prepare('DELETE FROM room_inventory_item').run()
+	})
+
+	// The edit: `PUT /econ/roomOffer/{roomId}/{originId}` (no `room/` segment), the whole DTO
+	// in the body with `OriginId` null, as the live client sends it.
+	test('room offers: PUT replaces an offer the room has', async () => {
+		const define = async (name: string) =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/econ/roomInventory/room/2511`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+						body: JSON.stringify({ Name: name }),
+					})
+				).json()) as { Value: { OriginId: string } }
+			).Value.OriginId
+		const voucher = await define('Voucher')
+		const FAILED = {
+			Value: null,
+			Success: false,
+			Error: 'Failed to save room offer',
+			error_id: null,
+		}
+
+		const created = (await (
+			await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+				body: JSON.stringify({ Name: 'offer', Price: 5, ItemMappings: [] }),
+			})
+		).json()) as { Value: { OriginId: string; CreatedAt: string } }
+		const id = created.Value.OriginId
+
+		const put = async (roomId: number, originId: string, payload: unknown, sub = '1') =>
+			exports.default.fetch(`${ORIGIN}/econ/roomOffer/${roomId}/${originId}`, {
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json', ...(await bearer(sub)) },
+				body: JSON.stringify(payload),
+			})
+		const edit = {
+			Name: 'Last one standing voucher',
+			Description: 'offer 4',
+			ImageName: null,
+			Price: 1,
+			HasDynamicPrice: false,
+			MinimumDynamicPrice: null,
+			MaximumDynamicPrice: null,
+			MaxNumPurchasesPerPlayer: null,
+			MaxCountPerPurchase: 1,
+			ItemMappings: [{ ItemType: 1, ItemOriginId: voucher, Count: 1 }],
+			PriceUnitId: null,
+			OriginId: null,
+			AllowRename: false,
+			Visibility: 0,
+			IsGiftable: true,
+		}
+
+		expect(
+			(
+				await exports.default.fetch(`${ORIGIN}/econ/roomOffer/2511/${id}`, {
+					method: 'PUT',
+					body: '{}',
+				})
+			).status
+		).toBe(401)
+		expect((await put(2511, id, edit, '3')).status).toBe(403)
+		for (const [roomId, originId, payload] of [
+			[2511, '33333333-3333-3333-3333-333333333333', edit],
+			[999999, id, edit],
+			[2511, id, { ...edit, Name: '' }],
+			[2511, id, { ...edit, Price: -1 }],
+			[
+				2511,
+				id,
+				{
+					...edit,
+					ItemMappings: [
+						{ ItemType: 1, ItemOriginId: '33333333-3333-3333-3333-333333333333', Count: 1 },
+					],
+				},
+			],
+		] as const) {
+			expect(await (await put(roomId, originId, payload)).json()).toEqual(FAILED)
+		}
+
+		// The co-owner edits it, naming the id in upper case: same id, same CreatedAt.
+		const updated = (await (await put(2511, id.toUpperCase(), edit, '2')).json()) as {
+			Value: Record<string, unknown>
+		}
+		expect(updated).toMatchObject({ Success: true, Error: null, error_id: null })
+		const { PriceUnitId: _unit, AllowRename: _rename, OriginId: _id, ...served } = edit
+		expect(updated.Value).toMatchObject({
+			...served,
+			PriceUnitOriginId: null,
+			Version: 2,
+			OriginId: id,
+			RoomId: 2511,
+			CreatedAt: created.Value.CreatedAt,
+		})
+		expect(updated.Value).not.toHaveProperty('AllowRename')
+		expect(updated.Value).not.toHaveProperty('PriceUnitId')
+		expect(
+			await (await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`)).json()
+		).toEqual([updated.Value])
+
+		// Another room's offer is refused, not moved.
+		await env.DB.prepare(`UPDATE room_offer SET room_id = 9999 WHERE origin_id = ?1`).bind(id).run()
+		expect(await (await put(2511, id, edit)).json()).toEqual(FAILED)
+
+		await env.DB.prepare('DELETE FROM room_offer').run()
+		await env.DB.prepare('DELETE FROM room_inventory_item').run()
+	})
+
+	// Buying an offer. Room 2511 is account 1's, with 2 as co-owner; 7801 and 7802 are
+	// visitors. The body and the answer's shape are the live client's.
+	test('room offers: purchase for tokens (paying the owner) or room currency (paying nobody)', async () => {
+		const define = async (name: string) =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/econ/roomInventory/room/2511`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+						body: JSON.stringify({ Name: name }),
+					})
+				).json()) as { Value: { OriginId: string } }
+			).Value.OriginId
+		const [voucher, gem] = [await define('Voucher'), await define('Gem')]
+		const coin = '7c0ffee0-0000-4000-8000-000000000001'
+		const now = '2026-01-01T00:00:00.000Z'
+		await env.DB.prepare(
+			`INSERT INTO room_currency (currency_id, room_id, name, description, limit_amount, shape, color, created_at, modified_at)
+			 VALUES (?1, 2511, 'Coin', '', 100, 0, 0, ?2, ?2)`
+		)
+			.bind(coin, now)
+			.run()
+
+		const createOffer = async (fields: Record<string, unknown>) =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/econ/roomOffer/room/2511`, {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+						body: JSON.stringify({
+							Name: 'offer',
+							Price: 10,
+							MaxCountPerPurchase: 3,
+							IsGiftable: true,
+							ItemMappings: [
+								{ ItemType: 1, ItemOriginId: voucher, Count: 1 },
+								{ ItemType: 1, ItemOriginId: gem, Count: 2 },
+								{ ItemType: 1, ItemOriginId: voucher, Count: 1 },
+							],
+							...fields,
+						}),
+					})
+				).json()) as { Value: { OriginId: string } }
+			).Value.OriginId
+		const tokenOffer = await createOffer({})
+		const coinOffer = await createOffer({ PriceUnitId: coin, IsGiftable: false })
+		const emptyOffer = await createOffer({ ItemMappings: [] })
+
+		const setTokens = (accountId: number, amount: number) =>
+			env.DB.prepare(
+				'INSERT OR REPLACE INTO balance (account_id, currency_type, amount) VALUES (?1, 2, ?2)'
+			)
+				.bind(accountId, amount)
+				.run()
+		const tokens = async (accountId: number) =>
+			(
+				await env.DB.prepare(
+					'SELECT amount FROM balance WHERE account_id = ?1 AND currency_type = 2'
+				)
+					.bind(accountId)
+					.first<{ amount: number }>()
+			)?.amount
+		const coins = async (playerId: number) =>
+			(
+				await env.DB.prepare(
+					'SELECT amount FROM room_balance WHERE currency_id = ?1 AND player_id = ?2'
+				)
+					.bind(coin, playerId)
+					.first<{ amount: number }>()
+			)?.amount ?? 0
+		await setTokens(1, 1000)
+		await setTokens(7801, 100)
+		await setTokens(7802, 5)
+		await env.DB.prepare(
+			'INSERT OR REPLACE INTO room_balance (currency_id, player_id, amount) VALUES (?1, 7801, 25)'
+		)
+			.bind(coin)
+			.run()
+
+		const buy = async (
+			sub: string | null,
+			originId: string,
+			fields: Record<string, unknown> = {},
+			roomId = 2511
+		) =>
+			exports.default.fetch(`${ORIGIN}/econ/roomOffer/${roomId}/${originId}/purchase`, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					...(sub === null ? {} : await bearer(sub)),
+				},
+				body: JSON.stringify({
+					NumOffersPurchased: 1,
+					TransactionId: '55ff061c-c65d-47b5-ace8-75c98b785639',
+					ExpectedTotalPrice: 10,
+					ExpectedPriceUnitOriginId: null,
+					ExpectedRoomOfferVersion: 0,
+					ConcurrencyCodeByItemOriginIdMap: { [voucher]: null },
+					GiftRecipientAccountId: null,
+					...fields,
+				}),
+			})
+		type Answer = {
+			OperationResult: number
+			BalanceUpdateResult: number
+			TokenBalanceResponse: { Balance: number; CurrencyType: number; Platform: number }
+			PlayerRoomInventoryItems: Array<{
+				RoomId: number
+				RoomInventoryItemOriginId: string
+				Count: number
+				ConcurrencyCode: string
+			}>
+		}
+		const answer = async (res: Response) => {
+			expect(res.status).toBe(200)
+			return (await res.json()) as Answer
+		}
+		const refused = (code: number, balance: number) => ({
+			OperationResult: 1,
+			BalanceUpdateResult: code,
+			TokenBalanceResponse: { Balance: balance, CurrencyType: 2, Platform: -2 },
+			PlayerRoomInventoryItems: [],
+		})
+		const counts = (a: Answer) =>
+			Object.fromEntries(
+				a.PlayerRoomInventoryItems.map((h) => [h.RoomInventoryItemOriginId, h.Count])
+			)
+
+		expect((await buy(null, tokenOffer)).status).toBe(401)
+
+		// The refusals: nothing charged, nothing given.
+		for (const [fields, code, originId, roomId] of [
+			[{}, 4, '33333333-3333-3333-3333-333333333333', 2511],
+			[{}, 4, tokenOffer, 9999],
+			[{}, 4, emptyOffer, 2511],
+			[{ NumOffersPurchased: 0 }, 7, tokenOffer, 2511],
+			[{ NumOffersPurchased: 4, ExpectedTotalPrice: 40 }, 7, tokenOffer, 2511],
+			[{ GiftRecipientAccountId: -1 }, 8, tokenOffer, 2511],
+			[{ GiftRecipientAccountId: 7802, ExpectedPriceUnitOriginId: coin }, 8, coinOffer, 2511],
+			[{ ExpectedTotalPrice: 0 }, 6, tokenOffer, 2511],
+			[{ ExpectedPriceUnitOriginId: coin }, 6, tokenOffer, 2511],
+			[{}, 6, coinOffer, 2511],
+		] as const) {
+			expect(
+				await answer(await buy('7801', originId, fields, roomId)),
+				JSON.stringify(fields)
+			).toEqual(refused(code, 100))
+		}
+		expect(await answer(await buy('7802', tokenOffer))).toEqual(refused(2, 5))
+		expect(await tokens(7801)).toBe(100)
+		expect(
+			await env.DB.prepare('SELECT COUNT(*) AS n FROM room_inventory_item_player').first()
+		).toEqual({ n: 0 })
+
+		// For tokens: 2 offers at 10 each leave the buyer and reach the owner. Each mapping gives
+		// its Count per offer, a repeated item summed.
+		const bought = await answer(
+			await buy('7801', tokenOffer, { NumOffersPurchased: 2, ExpectedTotalPrice: 20 })
+		)
+		expect(bought).toMatchObject({
+			OperationResult: 0,
+			BalanceUpdateResult: 0,
+			TokenBalanceResponse: { Balance: 80, CurrencyType: 2, Platform: -2 },
+		})
+		expect(counts(bought)).toEqual({ [voucher]: 4, [gem]: 4 })
+		expect(bought.PlayerRoomInventoryItems[0]).toMatchObject({ RoomId: 2511 })
+		expect(bought.PlayerRoomInventoryItems[0]!.ConcurrencyCode).toMatch(/^[0-9a-f-]{36}$/)
+		expect(await tokens(1)).toBe(1020)
+
+		// A gift: 7801 pays, 7802 gets the items.
+		const gifted = await answer(await buy('7801', tokenOffer, { GiftRecipientAccountId: 7802 }))
+		expect(gifted.TokenBalanceResponse.Balance).toBe(70)
+		expect(counts(gifted)).toEqual({ [voucher]: 2, [gem]: 2 })
+		expect(await tokens(1)).toBe(1030)
+
+		// The room's managers pay nothing, sending 0 — the live client's body for the owner.
+		const free = await answer(await buy('2', tokenOffer, { ExpectedTotalPrice: 0 }))
+		expect(free).toMatchObject({ OperationResult: 0, BalanceUpdateResult: 0 })
+		expect(await tokens(1)).toBe(1030)
+
+		// For room currency: it leaves the buyer and nobody is paid; tokens are untouched.
+		const coinBuy = { ExpectedPriceUnitOriginId: coin.toUpperCase() }
+		const withCoins = await answer(await buy('7801', coinOffer, coinBuy))
+		expect(withCoins).toMatchObject({
+			BalanceUpdateResult: 0,
+			TokenBalanceResponse: { Balance: 70 },
+		})
+		expect(await coins(7801)).toBe(15)
+		expect(await tokens(1)).toBe(1030)
+		await buy('7801', coinOffer, coinBuy)
+		expect(await answer(await buy('7801', coinOffer, coinBuy))).toEqual(refused(2, 70))
+		expect(await coins(7801)).toBe(5)
+
+		await env.DB.prepare('DELETE FROM room_offer').run()
+		await env.DB.prepare('DELETE FROM room_inventory_item').run()
+		await env.DB.prepare('DELETE FROM room_inventory_item_player').run()
+		await env.DB.prepare('DELETE FROM room_currency WHERE currency_id = ?1').bind(coin).run()
+		await env.DB.prepare('DELETE FROM room_balance WHERE currency_id = ?1').bind(coin).run()
 	})
 
 	test('GET /api/ugcPurchasables/v1/items/room/:roomId lists keys, consumables and currency packs as one shop', async () => {
@@ -4062,7 +4952,7 @@ describe('econ endpoints', () => {
 				ModifiedAt: consumable.ModifiedAt,
 			},
 			{
-				ItemType: 3,
+				ItemType: 2,
 				ItemId: offer.CurrencyPurchaseOfferId,
 				// So a pack is labelled by what it is, and wears the currency's description.
 				Name: '100 Gems',
@@ -4078,6 +4968,70 @@ describe('econ endpoints', () => {
 		])
 		// Another room's shop is untouched.
 		expect(await shop(92)).toEqual([])
+	})
+
+	// Room offers join the shop as ItemType 5, after the other kinds: ItemId is the offer's
+	// OriginId and PurchaseCurrencyId its PriceUnitId (null: tokens).
+	test('GET /api/ugcPurchasables/v1/items/room/:roomId lists room offers as ItemType 5', async () => {
+		const coin = 'c0ffee00-0000-4000-8000-000000009401'
+		const insert = (
+			originId: string,
+			name: string,
+			price: number,
+			unit: string | null,
+			at: string
+		) =>
+			env.DB.prepare(
+				`INSERT INTO room_offer (origin_id, room_id, name, description, image_name, price, item_mappings, price_unit_id, created_at, modified_at)
+				 VALUES (?1, 94, ?2, 'offer 4', NULL, ?3, '[]', ?4, ?5, ?5)`
+			)
+				.bind(originId, name, price, JSON.stringify(unit), at)
+				.run()
+		await insert(
+			'5a3c4b24-2970-54d6-9548-ae35a77ffb11',
+			'Last one standing voucher',
+			1,
+			null,
+			'2026-11-01T00:00:00.000Z'
+		)
+		await insert(
+			'5a3c4b24-2970-54d6-9548-ae35a77ffb12',
+			'Coin deal',
+			30,
+			coin,
+			'2026-11-02T00:00:00.000Z'
+		)
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/ugcPurchasables/v1/items/room/94`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual([
+			{
+				ItemType: 5,
+				ItemId: '5a3c4b24-2970-54d6-9548-ae35a77ffb11',
+				Name: 'Last one standing voucher',
+				Description: 'offer 4',
+				ImageName: null,
+				RoomId: 94,
+				Price: 1,
+				PurchaseCurrencyId: null,
+				CreatedAt: '2026-11-01T00:00:00.000Z',
+				ModifiedAt: '2026-11-01T00:00:00.000Z',
+			},
+			{
+				ItemType: 5,
+				ItemId: '5a3c4b24-2970-54d6-9548-ae35a77ffb12',
+				Name: 'Coin deal',
+				Description: 'offer 4',
+				ImageName: null,
+				RoomId: 94,
+				Price: 30,
+				PurchaseCurrencyId: coin,
+				CreatedAt: '2026-11-02T00:00:00.000Z',
+				ModifiedAt: '2026-11-02T00:00:00.000Z',
+			},
+		])
+
+		await env.DB.prepare('DELETE FROM room_offer WHERE room_id = 94').run()
 	})
 
 	test('2026 room-offer purchase counts use the captured result envelope', async () => {
@@ -4217,6 +5171,56 @@ describe('econ endpoints', () => {
 			}),
 		})
 		expect(((await legacy.json()) as { Success: boolean }).Success).toBe(false)
+	})
+
+	test('bulkpurchase of a numbered listing whose drop is a custom item names it on the box', async () => {
+		// 26805, Run The Block Velcro Sneakers: an ordinary sf3-2025 listing whose drop names a
+		// first-party custom avatar item by guid, with `AvatarItemDesc` empty. The item was always
+		// granted, but the box came back with `CustomAvatarItemId: null` and so named nothing.
+		const listing = storeListings.find((i) => i.PurchasableItemId === 26805)!
+		const guid = listing.GiftDrop.CustomAvatarItemId as string
+		expect(guid).toBe('9ea59e1d-0b1f-4492-8663-5a6a70908046')
+		const headers = {
+			...((await bearer('4803', undefined, '20250718.01')) as Record<string, string>),
+			'Content-Type': 'application/json',
+		}
+		const res = await exports.default.fetch(`${ORIGIN}/api/items/bulkpurchase`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				PurchaseItemRequests: [
+					{
+						ItemPurchaseMethodId: { Type: 0, NumberId: 26805, Guid: null },
+						RequestedPrice: listing.Prices.find((p) => p.CurrencyType === 2)!.Price,
+						Gift: null,
+						CouponConsumablePlayerMappingId: null,
+						DuplicateItemCount: 1,
+					},
+				],
+				StorefrontType: 3,
+				CurrencyType: 2,
+				BypassGiftPackages: false,
+				AllowPartialSuccess: true,
+				ShoppingBagId: null,
+			}),
+		})
+		const body = (await res.json()) as {
+			Success: boolean
+			Value: { BalanceUpdates: Array<{ Data: { GiftPackage: Record<string, unknown> } }> }
+		}
+		expect(body.Success).toBe(true)
+		expect(body.Value.BalanceUpdates[0]?.Data.GiftPackage).toMatchObject({
+			CustomAvatarItemId: guid,
+			AvatarItemDesc: '',
+			AvatarItemType: 0,
+		})
+
+		// The stored box — what `GET /api/avatar/v2/gifts` serves — names it too.
+		const gifts = (await (
+			await exports.default.fetch(`${ORIGIN}/api/avatar/v2/gifts`, { headers })
+		).json()) as Array<Record<string, unknown>>
+		expect(gifts).toHaveLength(1)
+		expect(gifts[0]).toMatchObject({ CustomAvatarItemId: guid, AvatarItemType: 0 })
 	})
 
 	test('bulkpurchase resolves numbered lines against the storefront file alone', async () => {
@@ -5361,12 +6365,9 @@ describe('econ endpoints', () => {
 			SubscriberPrices: [{ CurrencyType: 2, Price: 85, StorefrontSaleData: null }],
 		})
 
-		// An id with no storefront still 404s, and 1704 is gone — it was a stand-in for a store
-		// that turned out to be this one.
-		for (const id of [1705, 1704]) {
-			const res = await exports.default.fetch(`${ORIGIN}/api/storefronts/v3/giftdropstore/${id}`)
-			expect(res.status, String(id)).toBe(404)
-		}
+		// An id with no storefront still 404s.
+		const missing = await exports.default.fetch(`${ORIGIN}/api/storefronts/v3/giftdropstore/9999`)
+		expect(missing.status).toBe(404)
 	})
 
 	// Item 73 in sf3.json — "Bowtie (White)", 450 RecCenterTokens (CurrencyType 2).
@@ -7763,6 +8764,7 @@ describe('econ endpoints', () => {
 			// The week's reward is a SKIN, so this is null whatever the block says: a 0 would
 			// send the client looking for an avatar item that does not exist.
 			AvatarItemType: gift.AvatarItemDesc === '' ? null : gift.AvatarItemType,
+			CustomAvatarItemId: null,
 			EquipmentPrefabName: gift.EquipmentPrefabName,
 			EquipmentModificationGuid: gift.EquipmentModificationGuid,
 			CurrencyType: 0,
@@ -8334,6 +9336,41 @@ describe('econ endpoints', () => {
 		expect((reopened?.granted_at ?? '') > (opened ?? '')).toBe(true)
 	})
 
+	test('Rec Room Plus doubles the game-reward tokens and their daily cap', async () => {
+		const request = async (body: string) =>
+			exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
+				method: 'POST',
+				headers: {
+					...(await plusBearer('86')),
+					'Content-Type': 'application/x-www-form-urlencoded',
+				},
+				body,
+			})
+		const tokens = () =>
+			getBalance(env.DB, 86, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
+		const start = await tokens()
+
+		// FirstActivityOfDay's bonus doubles, still outside the cap.
+		expect((await request('rewardType=FirstActivityOfDay&giftContext=Soccer')).status).toBe(200)
+		expect(await tokens()).toBe(start + 500)
+		const base = start + 500
+
+		// Each claim pays 500, in a box saying so, five times over: the cap is 2500.
+		for (const ctx of ['Soccer', 'Paintball', 'Bowling', 'Basketball', 'Dodgeball']) {
+			expect((await request(`rewardType=PostGameActivity&giftContext=${ctx}`)).status).toBe(200)
+		}
+		expect(await tokens()).toBe(base + 2500)
+		const boxes = (await giftBoxes('86')).filter((b) => b.GiftContext === 51)
+		expect(boxes).toHaveLength(6)
+		expect(boxes.every((b) => b.Currency === 500)).toBe(true)
+
+		// At the doubled cap: nothing more.
+		expect((await request('rewardType=PostQuestActivity&giftContext=Quest_Goblin_S')).status).toBe(
+			200
+		)
+		expect(await tokens()).toBe(base + 2500)
+	})
+
 	test('game-reward XP stops at 150 per player per 24h, FirstActivityOfDay aside', async () => {
 		const request = async (body: string) =>
 			exports.default.fetch(`${ORIGIN}/api/gamerewards/v1/request`, {
@@ -8518,6 +9555,7 @@ describe('econ endpoints', () => {
 		expect(await res.json()).toEqual([])
 	})
 
+	const NO_SUBSCRIPTION = { Subscription: null, PlatformAccountSubscribedPlayerId: null }
 	const getSubscription = async (headers: Record<string, string> = {}) =>
 		exports.default.fetch(`${ORIGIN}/api/CampusCard/v1/UpdateAndGetSubscription`, {
 			method: 'POST',
@@ -8811,15 +9849,17 @@ describe('econ endpoints', () => {
 		expect(expires.getUTCDate()).toBe(created.getUTCDate())
 	})
 
-	test('POST /api/CampusCard/v1/UpdateAndGetSubscription is {} without the developer role', async () => {
+	test('POST /api/CampusCard/v1/UpdateAndGetSubscription is a null Subscription without Plus', async () => {
 		// A plain player's token: valid, no elevated role, and no `hasPlus` on the account.
-		expect(await (await getSubscription(await bearer('206', ['gameClient']))).json()).toEqual({})
+		expect(await (await getSubscription(await bearer('206', ['gameClient']))).json()).toEqual(
+			NO_SUBSCRIPTION
+		)
 		// A token with no `role` claim at all.
-		expect(await (await getSubscription(await bearer('206'))).json()).toEqual({})
+		expect(await (await getSubscription(await bearer('206'))).json()).toEqual(NO_SUBSCRIPTION)
 		// No token: "not subscribed" rather than 401, so a loading client isn't stalled.
 		const anon = await getSubscription()
 		expect(anon.status).toBe(200)
-		expect(await anon.json()).toEqual({})
+		expect(await anon.json()).toEqual(NO_SUBSCRIPTION)
 	})
 
 	// Plus reaches this worker as the token's `rn.plus` claim, which `auth` stamps from
@@ -8849,7 +9889,7 @@ describe('econ endpoints', () => {
 	test('the developer role alone is not a Rec Room Plus subscription', async () => {
 		const dev = await getSubscription(await bearer('9210', ['gameClient', 'developer']))
 		expect(dev.status).toBe(200)
-		expect(await dev.json()).toEqual({})
+		expect(await dev.json()).toEqual(NO_SUBSCRIPTION)
 
 		// …and it buys nothing at the subscriber price either, so the report and the buy path
 		// agree. 85 is the SubscriberPrices entry for sf300's 2089; 95 is the list price.
@@ -8899,6 +9939,7 @@ describe('econ endpoints', () => {
 			)
 		)
 		expect([...documented].sort()).toEqual([
+			'DELETE /econ/roomInventory/items/{roomId}/{originId}',
 			'GET /api/CampusCard/v1/SignUpBonus',
 			'GET /api/avatar/v1/defaultbaseavataritems',
 			'GET /api/avatar/v1/defaultunlocked',
@@ -8990,11 +10031,17 @@ describe('econ endpoints', () => {
 			'POST /api/timedCurrencyGrants/update',
 			'POST /api/ugcPurchasables/v1/items/bulk',
 			'POST /circuitsRoomRewards/grantRoomBadge',
+			'POST /econ/roomInventory/room/{roomId}',
+			'POST /econ/roomInventory/v2/award',
+			'POST /econ/roomOffer/room/{roomId}',
+			'POST /econ/roomOffer/{roomId}/{originId}/purchase',
 			'PUT /api/equipment/v1/update',
 			'PUT /api/roomconsumables/v1/roomConsumable',
 			'PUT /api/roomconsumables/v1/roomConsumable/{id}/consume',
 			'PUT /api/roomconsumables/v1/roomconsumable/{id}/purchase/{via}',
 			'PUT /api/roomkeys/v1/updateAll',
+			'PUT /econ/roomInventory/items/{roomId}/{originId}',
+			'PUT /econ/roomOffer/{roomId}/{originId}',
 		])
 
 		// Every operation carries a summary — a path present but undescribed is not
@@ -10200,5 +11247,65 @@ describe('site bridge: la boutique depuis le site', () => {
 		})
 		expect(buy.status).toBe(400)
 		expect(await balanceOf('pontpauvre')).toBe(before)
+	})
+})
+describe('room boosts', () => {
+	// The 2026 client spends a Room Boost through the ordinary consume route, once per unit, with
+	// the room of its instance and a fresh GUID per request.
+	test('consuming a Room Boost in a room records a boost, once per RequestId', async () => {
+		const consume = async (body: Record<string, unknown>) =>
+			exports.default.fetch(`${ORIGIN}/api/consumables/v1/consume`, {
+				method: 'POST',
+				headers: { ...(await bearer('701')), 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			})
+		const boosts = async () =>
+			(
+				await env.DB.prepare(
+					'SELECT account_id, request_id, amount FROM room_boost WHERE room_id = 2511 ORDER BY id'
+				).all<{ account_id: number; request_id: string; amount: number }>()
+			).results
+		const owned = async (id: number) =>
+			(
+				await env.DB.prepare('SELECT count FROM consumable WHERE id = ?1')
+					.bind(id)
+					.first<{ count: number }>()
+			)?.count ?? 0
+		const first = '6f1d7a52-2c55-4b0e-9a8e-4f6a1c3b2d10'
+		const second = '0b9e3c4d-7a1f-4e2b-8c5d-1a2b3c4d5e6f'
+
+		const id = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 10)
+		expect(
+			(await consume({ Id: id, DeltaCount: 1, IsRRO: true, RequestId: first, RoomId: 2511 })).status
+		).toBe(200)
+		expect(await boosts()).toEqual([{ account_id: 701, request_id: first, amount: 1 }])
+		expect(await owned(id)).toBe(9)
+
+		// The client retries a consume it got no answer to: the same RequestId spends nothing.
+		await consume({ Id: id, DeltaCount: 1, RequestId: first, RoomId: 2511 })
+		expect(await boosts()).toHaveLength(1)
+		expect(await owned(id)).toBe(9)
+
+		// Asking for more than is left records what was actually spent.
+		await consume({ Id: id, DeltaCount: 10, RequestId: second, RoomId: 2511 })
+		expect((await boosts())[1]).toEqual({ account_id: 701, request_id: second, amount: 9 })
+		expect(await owned(id)).toBe(0)
+		expect(await getRoomBoostCount(env.DB, 2511)).toBe(10)
+
+		// A boost with no existing room would be lost: it is not spent at all.
+		const kept = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 2)
+		await consume({ Id: kept, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: 99999999 })
+		await consume({ Id: kept, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: null })
+		await consume({ Id: kept, DeltaCount: 1 })
+		expect(await owned(kept)).toBe(2)
+		expect(await boosts()).toHaveLength(2)
+
+		// Any other consumable ignores RequestId and RoomId, as before.
+		const pizza = await grantConsumable(env.DB, 701, 'Supreme Pizza', 2)
+		await consume({ Id: pizza, DeltaCount: 1, RequestId: crypto.randomUUID(), RoomId: 2511 })
+		expect(await owned(pizza)).toBe(1)
+		expect(await boosts()).toHaveLength(2)
+
+		await env.DB.prepare('DELETE FROM room_boost WHERE room_id = 2511').run()
 	})
 })

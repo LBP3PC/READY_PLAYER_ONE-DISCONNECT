@@ -4,17 +4,28 @@ import {
 	clearDormSaveBlob,
 	clearPasswordHash,
 	createGift,
-	deleteRoomInstancesByRoom,
+	createNotification,
+	CURATED_ROW_OWNER,
+	CURATED_ROW_TYPE,
+	CURATED_ROWS,
 	getAccount,
+	getAccountByUsername,
+	getAccountsByIds,
 	getImageById,
 	getOnlinePlayerIds,
 	getPlayerIdsInRoom,
+	getPlayerList,
 	getPresences,
+	getRoomsByIds,
+	isCuratedRowSlug,
+	listAccountIpsFor,
+	listFlaggedAccounts,
 	movePlayerToDorm,
+	setListItems,
 	updateAccount,
 	writeAuditLog,
 } from '@repo/domain'
-import { PlatformType } from '@repo/domain/src/enums'
+import { MessageType, PlatformType } from '@repo/domain/src/enums'
 import { intVar, logger } from '@repo/hono-helpers'
 import { isStaff, validateAndGetAccountId, validateAndGetRoles } from '@repo/jwt'
 
@@ -27,10 +38,11 @@ import { getCustomAvatarItem } from '../../api/src/custom-avatar-items-db'
 import {
 	banBlockDetails,
 	banFromReport,
-	createReport,
+	deleteReport,
 	getActiveBan,
 	getBansInForce,
 	getReportById,
+	getReportersOf,
 	getReportsAgainst,
 	getTopReported,
 	parseReportKind,
@@ -39,7 +51,7 @@ import {
 import { getWarningsAgainst } from '../../api/src/warnings-db'
 // The platform links, owned by `auth`: a Discord link carries the roles its member held at
 // their claim or the last daily sweep (discord-roles.ts), which is what the role drop reads.
-import { getLinksForPlatform } from '../../auth/src/platform-db'
+import { getLinksForAccount, getLinksForPlatform } from '../../auth/src/platform-db'
 // Balances, owned by `econ`. A staff token gift is the same credit econ's own faucets make.
 import {
 	ALL_PLATFORMS,
@@ -64,12 +76,13 @@ import { getEquipment, grantEquipment } from '../../econ/src/equipment-db'
 import { grantCustomAvatarItem, ownedCustomAvatarItemIds } from '../../econ/src/inventory-custom-db'
 // The notification ids and the kick frame's recovered shape, owned by `notify`. Both are
 // imported as values/types with no runtime dependencies.
+import { KickReportCategory } from '../../notify/src/notification-payloads'
 import { NotificationType } from '../../notify/src/notification-types'
 // The sweep itself, so a developer can run it on demand instead of waiting for the cron.
 import { refreshDiscordRoles } from './discord-roles'
 
 import type { Context, MiddlewareHandler } from 'hono'
-import type { GiftContent } from '@repo/domain'
+import type { Account, CuratedRowSlug, GiftContent } from '@repo/domain'
 import type { CustomAvatarItem } from '../../api/src/custom-avatar-items-db'
 import type { ReportRow, ReportSearch } from '../../api/src/reports-db'
 import type { CatalogRow } from '../../econ/src/catalog-db'
@@ -287,6 +300,140 @@ async function kickBannedPlayer(c: Context<App>, report: ReportRow, moderatorId:
 }
 
 /**
+ * Throw the accounts a new ban reaches through the evasion arms (a shared platform identity
+ * or IP — see bans-db's `linkedAccounts`) out of whatever live instance they are in.
+ *
+ * `match` refuses those accounts every matchmake from now on, but an alt already standing in
+ * a room keeps its presence row there, and heartbeats keep that row alive. Tachyon admits a
+ * player only to the instance `match`'s `/tachyon?id=` reports from presence, so the stale row
+ * is what would keep vouching for the alt. Moving it to the dorm is the enforcement; the frame
+ * only makes a stock client actually leave.
+ *
+ * Only accounts in a REAL instance (positive id) are touched — the dorm and Orientation
+ * sentinels are negative, and a player in a menu has nothing to leave.
+ *
+ * The frame is a plain kick (`IsBan: false`, no duration), like `api`'s instant kick — NOT the
+ * ban screen `kickBannedPlayer` sends. A linked account may be a housemate behind the same
+ * address, and the ban screen would describe someone else's moderation record. The message
+ * names nobody.
+ *
+ * Best-effort per account, like `kickBannedPlayer`: the ban has already committed.
+ */
+async function kickLinkedAccounts(c: Context<App>, report: ReportRow, moderatorId: number) {
+	const bannedId = report.reported_player_id
+	let presences: Awaited<ReturnType<typeof getPresences<{ roomInstanceId?: number }>>>
+	try {
+		const linkedIds = [
+			...new Set(
+				(await linkedAccounts(c.env.DB, bannedId, armsFor(c.env))).map((l) => l.accountId)
+			),
+		]
+		if (linkedIds.length === 0) return
+		presences = await getPresences<{ roomInstanceId?: number }>(c.env.DB, linkedIds)
+	} catch (err) {
+		logger.error('failed to resolve accounts linked to a banned player', {
+			bannedPlayerId: bannedId,
+			moderatorId,
+			error: err instanceof Error ? err.message : String(err),
+		})
+		return
+	}
+
+	for (const [accountId, presence] of presences) {
+		const gameSessionId = presence.roomInstance?.roomInstanceId ?? 0
+		if (gameSessionId <= 0) continue
+		try {
+			await movePlayerToDorm(c.env.DB, accountId)
+			logger.info('moved a linked account out of its instance after a ban', {
+				accountId,
+				bannedPlayerId: bannedId,
+				gameSessionId,
+				reportId: report.id,
+			})
+			const frame: ModerationKickPayload = {
+				ReportCategory: KickReportCategory.Moderator,
+				Duration: 0,
+				GameSessionId: gameSessionId,
+				IsHostKick: false,
+				Message: 'You have been removed from this session.',
+				PlayerIdReporter: null,
+				IsBan: false,
+				IsVoiceModAutoban: false,
+				IsWarning: false,
+				VoteKickReason: '',
+				TimeoutStartedAt: null,
+			}
+			await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayersEphemeral(
+				[accountId],
+				NotificationType.ModerationKick,
+				{ ...frame }
+			)
+		} catch (err) {
+			logger.error('failed to move a linked account out of its instance', {
+				accountId,
+				bannedPlayerId: bannedId,
+				moderatorId,
+				error: err instanceof Error ? err.message : String(err),
+			})
+		}
+	}
+}
+
+/** What the Coach tells everyone who reported a player once that player is banned. */
+const REPORTER_THANKS =
+	"We've taken action against a player you've previously reported for bad conduct. Thank you for helping keep RecFlare a friendly and welcoming place!"
+
+/** The most reporters one ban thanks — each is a D1 write inside the ban's own request. */
+const MAX_REPORTERS_THANKED = 200
+
+/**
+ * Thank everyone who reported a player, once that player is banned: a Coach message to each
+ * distinct reporter, across ALL the reports against the player and not only the one the ban
+ * hangs on — each of them reported the conduct that was acted on.
+ *
+ * It is a real message, like `notify`'s `/internal/coach-message`: STORED first, so a
+ * reporter who is offline reads it from `GET /api/messages/v2/get` later, then pushed as a
+ * `MessageReceived` frame carrying the stored row's id. It names nobody — neither the banned
+ * player nor which report — so it cannot be used to confirm a particular ban.
+ *
+ * The acting moderator is skipped (a ban on a staff-filed report has them as its reporter,
+ * and they know), as are the Coach and the banned player themselves.
+ *
+ * Best-effort, like the kicks: the ban has already committed.
+ */
+async function thankReporters(c: Context<App>, report: ReportRow, moderatorId: number) {
+	const bannedId = report.reported_player_id
+	try {
+		const reporters = (await getReportersOf(c.env.DB, bannedId, MAX_REPORTERS_THANKED)).filter(
+			(id) => id !== moderatorId && id !== bannedId && id !== COACH_ACCOUNT_ID
+		)
+		if (reporters.length === 0) return
+
+		const frames: PlayerNotification[] = []
+		for (const playerId of reporters) {
+			const message = await createNotification(c.env.DB, {
+				FromPlayerId: COACH_ACCOUNT_ID,
+				ToPlayerId: playerId,
+				Type: MessageType.CoachMessage,
+				Data: REPORTER_THANKS,
+			})
+			frames.push({
+				playerId,
+				notificationType: NotificationType.MessageReceived,
+				data: { ...message },
+			})
+		}
+		await c.env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayers(frames)
+	} catch (err) {
+		logger.error('failed to thank the reporters of a banned player', {
+			bannedPlayerId: bannedId,
+			reportId: report.id,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+}
+
+/**
  * Record a ban or a lift on the `audit_log` table, against the moderator who made it.
  *
  * The report row only ever holds the ban's CURRENT state: a lift clears `banned_by` and
@@ -385,57 +532,16 @@ export async function getReportHandler(c: Context<App>) {
 	const report = await getReportById(c.env.DB, id)
 	if (report === null) return c.json({ error: 'No such report' }, 404)
 	const [withName] = await withImageNames(c.env.DB, [report])
-	return c.json(withName)
+	return c.json({ ...withName, details_markdown: isAiModerationReport(c.env, report) })
 }
 
 /**
- * File a minimal report as the acting moderator — the row a ban needs something to hang
- * on when there is no player report to act on.
- *
- * A ban lives ON a report (see reports-db), so moderating something nobody happened to
- * report — found in a log, seen first-hand, escalated from elsewhere — needs a row first.
- * The reporter is the moderator, from the token, never the body: that IS the record of who
- * raised it, and it is why nothing marks these rows as staff-created.
- *
- * WHO, WHAT KIND and WHY, and nothing else. Everything else on a report describes a
- * client-side moment that did not happen here: the heights the game measured, the instance
- * type, the event/invention/item ids — and `room_id`, which a player's report gets from
- * the client that filed it. A moderator does not know a room's numeric id and would have
- * to go and look it up, so the room goes in `details` along with the rest of the account
- * of what happened. A `roomId` in the body is therefore not read; player reports still
- * carry the column, and it is theirs alone.
+ * Whether a report was filed by the AI moderation bot (`AI_MODERATION_ID`), whose details
+ * are markdown and are rendered as such on the report's page. Nobody else's are.
  */
-export async function createReportHandler(c: Context<App>) {
-	const moderatorId = staffId(c)
-	const body = (await c.req.json().catch(() => null)) as {
-		reportedPlayerId?: unknown
-		reportCategory?: unknown
-		details?: unknown
-	} | null
-	if (body === null) return c.json({ error: 'Invalid request body' }, 400)
-
-	const reportedPlayerId = Number(body.reportedPlayerId)
-	if (!Number.isInteger(reportedPlayerId) || reportedPlayerId <= 0) {
-		return c.json({ error: 'reportedPlayerId is required' }, 400)
-	}
-	// A moderator filing a report against themselves is a mistake every time, and the ban
-	// it would justify locks the panel's own operator out of the game.
-	if (reportedPlayerId === moderatorId) {
-		return c.json({ error: 'You cannot file a report against yourself' }, 400)
-	}
-
-	const report = await createReport(c.env.DB, {
-		reporterPlayerId: moderatorId,
-		reportedPlayerId,
-		reportCategory: Number.isInteger(Number(body.reportCategory)) ? Number(body.reportCategory) : 0,
-		details: typeof body.details === 'string' && body.details !== '' ? body.details : null,
-	})
-	logger.info('a moderator filed a report by hand', {
-		reportId: report.id,
-		moderatorId,
-		reportedPlayerId,
-	})
-	return c.json(report)
+function isAiModerationReport(env: Env, report: ReportRow): boolean {
+	const botId = intVar(env.AI_MODERATION_ID, 0)
+	return botId > 0 && report.reporter_player_id === botId
 }
 
 /**
@@ -450,7 +556,8 @@ export async function createReportHandler(c: Context<App>) {
  * moderator to see it.
  *
  * Applying one also EJECTS the player from any instance they are in (see
- * {@link kickBannedPlayer}), best-effort and after the row is committed. The response
+ * {@link kickBannedPlayer}), best-effort and after the row is committed, and — when the
+ * player was not banned already — thanks everyone who reported them ({@link thankReporters}). The response
  * reports whether the frame went out, so the panel can say "banned, but they were offline"
  * rather than implying a kick that never happened.
  */
@@ -480,6 +587,10 @@ export async function banReportHandler(c: Context<App>) {
 	// no-op, and so the response can name who it reached.
 	const existing = await getReportById(c.env.DB, id)
 	if (existing === null) return c.json({ error: 'No such report' }, 404)
+	// Whether the player was ALREADY banned, by this report or another: extending a standing
+	// ban, or banning a second report, is not news to the people who reported them.
+	const alreadyBanned =
+		banned && (await getActiveBan(c.env.DB, existing.reported_player_id, now)) !== null
 
 	const report = await banFromReport(c.env.DB, id, {
 		banned,
@@ -497,8 +608,52 @@ export async function banReportHandler(c: Context<App>) {
 
 	await recordBanAudit(c, moderatorId, existing, report)
 
-	if (banned) await kickBannedPlayer(c, report, moderatorId)
+	if (banned) {
+		await kickBannedPlayer(c, report, moderatorId)
+		await kickLinkedAccounts(c, report, moderatorId)
+		if (!alreadyBanned) await thankReporters(c, report, moderatorId)
+	}
 	return c.json(report)
+}
+
+/**
+ * Delete a report — for the frivolous ones that clutter the tables and the triage counts.
+ *
+ * Refused with a 409 while a ban sits on the report (an expired one included): the ban
+ * lives on the row, so deleting it would erase the ban's record. Lift it first. The whole
+ * row goes into the audit log, so a deletion is recorded and can be put back by hand.
+ */
+export async function deleteReportHandler(c: Context<App>) {
+	const moderatorId = staffId(c)
+	const id = Number.parseInt(c.req.param('id') ?? '', 10)
+	if (Number.isNaN(id)) return c.json({ error: 'A numeric report id is required' }, 400)
+
+	const result = await deleteReport(c.env.DB, id)
+	if (result === null) return c.json({ error: 'No such report' }, 404)
+	if (!result.deleted) {
+		return c.json({ error: 'This report has a ban on it. Lift the ban before deleting it.' }, 409)
+	}
+
+	logger.info('a moderator deleted a report', {
+		reportId: id,
+		moderatorId,
+		reportedPlayerId: result.report.reported_player_id,
+	})
+	try {
+		await writeAuditLog(c.env.DB, {
+			playerId: moderatorId,
+			action: 'delete_report',
+			data: { reportId: id, report: result.report },
+		})
+	} catch (err) {
+		logger.error('could not write an audit log row', {
+			action: 'delete_report',
+			moderatorId,
+			reportId: id,
+			error: err instanceof Error ? err.message : String(err),
+		})
+	}
+	return c.json({ success: true })
 }
 
 /**
@@ -566,13 +721,56 @@ export async function playerHistoryHandler(c: Context<App>) {
  *
  * `arms` echoes the operator's `BAN_EVASION_MATCH` so the page can say which arms are live
  * — an empty list under `off` means the ban reaches exactly the one account.
+ *
+ * One row per account, not per arm as `linkedAccounts` returns them: a moderator reads
+ * "who is this and what do they log in with", so each row carries the account's username,
+ * EVERY platform identity on it (which platform, which id), its signup and last-login IPs
+ * and `ips`, every address it has ever been seen from (the `account_ip` history, most
+ * recent first, with when and how often), with `via` saying which arm(s) matched. `self`
+ * is the player asked about in the same shape (an empty `via`), so the page can show what
+ * the matches were made on. The identities and IPs are the account's own, not just the
+ * shared one — that is what lets an IP-only match be judged (a different Steam id on the
+ * same address reads as a housemate; no platform login at all reads as a throwaway; one
+ * shared address among twenty, seen once, reads differently from the only address either
+ * account has ever used). The Discord role snapshot stays off the wire — it's a benefits
+ * record, not identity.
  */
 export async function linkedAccountsHandler(c: Context<App>) {
 	const playerId = Number.parseInt(c.req.param('id') ?? '', 10)
 	if (Number.isNaN(playerId)) return c.json({ error: 'A numeric player id is required' }, 400)
 
 	const arms = armsFor(c.env)
-	return c.json({ playerId, arms, linked: await linkedAccounts(c.env.DB, playerId, arms) })
+	const matches = await linkedAccounts(c.env.DB, playerId, arms)
+	// The player themselves heads the list — same columns, so their logins and addresses
+	// sit directly above the accounts matched on them.
+	const ids = [playerId, ...new Set(matches.map((m) => m.accountId))]
+	const [accounts, links, ipsByAccount] = await Promise.all([
+		getAccountsByIds(c.env.DB, ids),
+		Promise.all(ids.map((id) => getLinksForAccount(c.env.DB, id))),
+		listAccountIpsFor(c.env.DB, ids),
+	])
+	const byId = new Map(accounts.map((a) => [a.accountId, a]))
+	const [self, ...linked] = ids.map((accountId, i) => {
+		const account = byId.get(accountId)
+		return {
+			accountId,
+			username: account?.username ?? null,
+			via: matches.filter((m) => m.accountId === accountId).map((m) => m.via),
+			platforms: (links[i] ?? []).map(({ platform, platformId }) => ({ platform, platformId })),
+			signupIp: account?.signupIp || null,
+			lastLoginIp: account?.lastLoginIp || null,
+			ips: (ipsByAccount.get(accountId) ?? []).map(
+				({ ip, firstSeen, lastSeen, hits, country }) => ({
+					ip,
+					country,
+					firstSeen,
+					lastSeen,
+					hits,
+				})
+			),
+		}
+	})
+	return c.json({ playerId, arms, self, linked })
 }
 
 // ---- Player actions ---------------------------------------------------------
@@ -594,6 +792,16 @@ const COACH_ACCOUNT_ID = 1
 export const DEFAULT_MAX_TOKEN_GIFT = 10_000
 
 /**
+ * The most one gift can carry when the caller is a DEVELOPER — ten times the operator's cap,
+ * and fixed rather than a knob. A developer is the one seeding a test account, or paying out
+ * something that cost more than a thank-you, and the typo guard above is sized for neither.
+ * Today every caller is one ({@link requireDeveloper} gates the gift), so this is the cap
+ * that binds; `MAX_TOKEN_GIFT` is what a moderator would get were the gift ever opened to
+ * them. Still a guard: a stray zero on 100,000 is 1,000,000, which is noticed.
+ */
+export const DEVELOPER_MAX_TOKEN_GIFT = 100_000
+
+/**
  * The most XP one gift can carry when the operator's `MAX_XP_GIFT` is unset — a typo guard,
  * as {@link DEFAULT_MAX_TOKEN_GIFT} is. Kept small for now: enough to cross the first few
  * levels, where every level to the top costs 15,090 in all (level 1 to 50).
@@ -601,10 +809,10 @@ export const DEFAULT_MAX_TOKEN_GIFT = 10_000
 export const DEFAULT_MAX_XP_GIFT = 100
 
 /**
- * The most a token DROP — the gift to everyone online at once — can carry per player. Fixed
- * rather than an operator knob like `MAX_TOKEN_GIFT`, and far under it: this one is multiplied
- * by however many players are on, and the drop is meant for a small thank-you to the whole
- * server, not a payout.
+ * The most a token DROP — the gift to everyone online at once, or everyone in a room — can
+ * carry per player. Fixed rather than an operator knob like `MAX_TOKEN_GIFT`, and far under
+ * it: this one is multiplied by however many players are on, and the drop is meant for a
+ * small thank-you to the whole server, not a payout.
  */
 export const MAX_TOKEN_DROP = 1_000
 
@@ -773,7 +981,7 @@ export async function giftTokensHandler(c: Context<App>) {
 
 	const body = (await c.req.json().catch(() => ({}))) as { amount?: unknown; message?: unknown }
 	const amount = Number(body.amount)
-	const refusal = tokenAmountRefusal(c, amount)
+	const refusal = tokenAmountRefusal(amount, maxTokenGift(c))
 	if (refusal !== null) return c.json({ error: refusal }, 400)
 	const message = giftMessage(body)
 	if (message === undefined) return c.json({ error: GIFT_MESSAGE_TOO_LONG }, 400)
@@ -799,16 +1007,27 @@ export async function giftTokensHandler(c: Context<App>) {
 
 /**
  * Why this token amount can't be sent, or null when it can. Shared by the one-player gift
- * and the room-wide one so they agree on what an amount is: any whole number within the
- * operator's cap, in either direction (see {@link sendTokens} for what each sign does).
+ * and the room-wide one so they agree on what an amount is: any whole number within `cap`,
+ * in either direction (see {@link sendTokens} for what each sign does). The caps differ —
+ * {@link maxTokenGift} for one player, {@link MAX_TOKEN_DROP} for a room — which is why the
+ * caller names it.
  */
-function tokenAmountRefusal(c: Context<App>, amount: number): string | null {
+function tokenAmountRefusal(amount: number, cap: number): string | null {
 	if (!Number.isInteger(amount)) return 'Enter a whole number of tokens, positive or negative'
-	const maxGift = intVar(c.env.MAX_TOKEN_GIFT, DEFAULT_MAX_TOKEN_GIFT)
-	if (Math.abs(amount) > maxGift) {
-		return `A gift can carry at most ${maxGift.toLocaleString()} tokens`
+	if (Math.abs(amount) > cap) {
+		return `A gift can carry at most ${cap.toLocaleString()} tokens`
 	}
 	return null
+}
+
+/**
+ * The most the one-player gift can carry for this caller: {@link DEVELOPER_MAX_TOKEN_GIFT}
+ * for a developer, the operator's `MAX_TOKEN_GIFT` for any other staff. Reads the roles
+ * {@link requireStaff} stashed, so only valid behind it.
+ */
+function maxTokenGift(c: Context<App>): number {
+	if (c.get('staffRoles').includes('developer')) return DEVELOPER_MAX_TOKEN_GIFT
+	return intVar(c.env.MAX_TOKEN_GIFT, DEFAULT_MAX_TOKEN_GIFT)
 }
 
 /**
@@ -980,6 +1199,10 @@ async function sendTokensToMany(
  * optional `message` on it — in batches, through {@link sendTokensToMany}. A player a
  * negative amount can't be taken from is SKIPPED rather than failing the room — the ones who
  * could afford it are debited regardless — and the response says who was missed.
+ *
+ * Capped at {@link MAX_TOKEN_DROP} per player in either direction, as the server-wide drop
+ * is, not at the one-player gift's cap: this one multiplies by a room, and a room is a drop's
+ * audience, not a payout's.
  */
 export async function giftRoomTokensHandler(c: Context<App>) {
 	const roomId = Number(c.req.param('roomId'))
@@ -989,7 +1212,7 @@ export async function giftRoomTokensHandler(c: Context<App>) {
 
 	const body = (await c.req.json().catch(() => ({}))) as { amount?: unknown; message?: unknown }
 	const amount = Number(body.amount)
-	const refusal = tokenAmountRefusal(c, amount)
+	const refusal = tokenAmountRefusal(amount, MAX_TOKEN_DROP)
 	if (refusal !== null) return c.json({ error: refusal }, 400)
 	const message = giftMessage(body)
 	if (message === undefined) return c.json({ error: GIFT_MESSAGE_TOO_LONG }, 400)
@@ -1014,29 +1237,7 @@ export async function giftRoomTokensHandler(c: Context<App>) {
 }
 
 /**
- * Delete every instance of a room from `room_instance`, from the room's own page. For a
- * room whose sessions have gone bad: the next player to matchmake in gets a fresh one.
- * Clearing a room with no instances succeeds and deletes nothing.
- */
-export async function clearRoomInstancesHandler(c: Context<App>) {
-	const roomId = Number(c.req.param('roomId'))
-	if (!Number.isInteger(roomId) || roomId <= 0) {
-		return c.json({ error: 'A numeric room id is required' }, 400)
-	}
-
-	const deleted = await deleteRoomInstancesByRoom(c.env.DB, roomId)
-
-	await recordPlayerAudit(c, 'clear_room_instances', { roomId, deleted })
-	logger.info('staff cleared room instances', {
-		moderatorId: staffId(c),
-		roomId,
-		deletedCount: deleted.length,
-	})
-	return c.json({ roomId, deleted })
-}
-
-/**
- * Send tokens to EVERYONE ONLINE right now — the server-wide drop behind the account page's
+ * Send tokens to EVERYONE ONLINE right now — the server-wide drop behind the admin page's
  * "Token drop" tab, beside the coach broadcast and the maintenance notice.
  *
  * The audience is every unexpired `presence` row, lobby included (see `getOnlinePlayerIds`),
@@ -1088,7 +1289,7 @@ export async function giftOnlineTokensHandler(c: Context<App>) {
 }
 
 /**
- * Send tokens to EVERYONE HOLDING A DISCORD ROLE — online or not. The account page's second
+ * Send tokens to EVERYONE HOLDING A DISCORD ROLE — online or not. The admin page's second
  * drop, beside the one to everyone online: the same box, the same cap, a different audience.
  *
  * The audience is every account whose Discord link records the role: the snapshot the
@@ -1639,41 +1840,248 @@ export async function grantPlusHandler(c: Context<App>) {
 /**
  * Whether the acting staff member's OWN account is a sandbox account — the `isSandbox`
  * flag `match` reads on every `GET /player/connection-info` to pick the sandbox Tachyon
- * pool over the live one. Self-only: the toggle on the account page is how a moderator or
- * developer moves THEMSELVES onto the test servers, not how anyone is moved by someone else
- * (an operator does that with `runx admin`, if at all).
+ * pool over the live one. The toggle on the admin page is how a moderator or developer
+ * moves THEMSELVES onto the test servers; a developer moves someone else from the sandbox
+ * list on the same tab (`setAccountFlagsHandler`).
  */
 export async function sandboxStatusHandler(c: Context<App>) {
 	const account = await getAccount(c.env.DB, staffId(c))
 	return c.json({ sandbox: account?.isSandbox === true })
 }
 
+/** The `{ sandbox: boolean }` body both sandbox setters take, or null when it's malformed. */
+async function sandboxBody(c: Context<App>): Promise<boolean | null> {
+	const body = (await c.req.json().catch(() => null)) as { sandbox?: unknown } | null
+	if (body === null || typeof body !== 'object' || typeof body.sandbox !== 'boolean') return null
+	return body.sandbox
+}
+
 /**
- * Opt the acting staff member in to or out of the sandbox pool: `{ sandbox: boolean }` sets
- * `isSandbox` on their own account. Idempotent — setting what's already set succeeds,
- * changes nothing and still answers the current state. Logged on `audit_log` like every
- * other account change staff make from the website, with `changed` saying whether anything
- * moved.
+ * Set `isSandbox` on an account and log it. Idempotent — setting what's already set
+ * succeeds, changes nothing and still answers the current state. Logged on `audit_log` like
+ * every other account change staff make from the website, with `changed` saying whether
+ * anything moved.
  *
  * `match` reads the account per connection-info request, so the switch is honoured the next
  * time the player joins a room instance; the instance they're standing in keeps its server.
  */
-export async function setSandboxHandler(c: Context<App>) {
-	const body = (await c.req.json().catch(() => null)) as { sandbox?: unknown } | null
-	if (body === null || typeof body !== 'object' || typeof body.sandbox !== 'boolean') {
-		return c.json({ error: 'Expected a JSON body with a boolean `sandbox`' }, 400)
-	}
-	const playerId = staffId(c)
-	const account = await getAccount(c.env.DB, playerId)
-	const was = account?.isSandbox === true
-	const changed = was !== body.sandbox
-	if (changed) await updateAccount(c.env.DB, playerId, { isSandbox: body.sandbox })
+async function writeSandbox(
+	c: Context<App>,
+	playerId: number,
+	wasSandbox: boolean,
+	sandbox: boolean
+) {
+	const changed = wasSandbox !== sandbox
+	if (changed) await updateAccount(c.env.DB, playerId, { isSandbox: sandbox })
 
-	await recordPlayerAudit(c, 'set_sandbox', { playerId, sandbox: body.sandbox, changed })
-	logger.info('staff set their sandbox flag', {
-		moderatorId: playerId,
-		sandbox: body.sandbox,
+	await recordPlayerAudit(c, 'set_sandbox', { playerId, sandbox, changed })
+	logger.info('staff set a sandbox flag', {
+		moderatorId: staffId(c),
+		playerId,
+		sandbox,
 		changed,
 	})
-	return c.json({ sandbox: body.sandbox, changed })
+	return { sandbox, changed }
+}
+
+/** Opt the acting staff member in to or out of the sandbox pool: `{ sandbox: boolean }`. */
+export async function setSandboxHandler(c: Context<App>) {
+	const sandbox = await sandboxBody(c)
+	if (sandbox === null)
+		return c.json({ error: 'Expected a JSON body with a boolean `sandbox`' }, 400)
+	const playerId = staffId(c)
+	const account = await getAccount(c.env.DB, playerId)
+	return c.json(await writeSandbox(c, playerId, account?.isSandbox === true, sandbox))
+}
+
+/**
+ * The account flags a developer manages from the admin page, a list each.
+ * `isModerator` and `isInfluencer` are roles `auth` stamps into the token's `role` claim, so
+ * they take effect on the player's NEXT sign-in or token refresh; `isSandbox` is read by
+ * `match` per room join. `isDeveloper` is deliberately absent — that stays with an operator
+ * (`runx admin grant-developer`).
+ */
+const ACCOUNT_FLAGS = ['isModerator', 'isInfluencer', 'isSandbox'] as const
+type AccountFlag = (typeof ACCOUNT_FLAGS)[number]
+type AccountFlags = Record<AccountFlag, boolean>
+
+function accountFlags(account: Account): AccountFlags {
+	return {
+		isModerator: account.isModerator === true,
+		isInfluencer: account.isInfluencer === true,
+		isSandbox: account.isSandbox === true,
+	}
+}
+
+/**
+ * Everyone holding one flag, named by `?flag=` — one admin list per flag. Developer-only,
+ * like the setter.
+ */
+export async function listAccountFlagsHandler(c: Context<App>) {
+	const flag = c.req.query('flag')
+	if (!(ACCOUNT_FLAGS as readonly string[]).includes(flag ?? '')) {
+		return c.json({ error: `Expected ?flag= one of ${ACCOUNT_FLAGS.join(', ')}` }, 400)
+	}
+	const accounts = await listFlaggedAccounts(c.env.DB, flag as AccountFlag)
+	return c.json({
+		accounts: accounts.map((a) => ({
+			accountId: a.accountId,
+			username: a.username,
+			displayName: a.displayName,
+		})),
+	})
+}
+
+/**
+ * Set any of a player's flags. The body names the player by `username` (a leading `@` is
+ * fine) or `accountId`, and some of `isModerator`, `isInfluencer`, `isSandbox` as booleans;
+ * the flags it leaves out are left alone. Developer-only — two are privileges, and the third
+ * moves someone else's voice server. An unknown player is a 404 rather than a flag on an
+ * account that doesn't exist. Idempotent; answers the player, every flag's resulting value
+ * and `changed`, the flags that moved, and logs it on `audit_log` as `set_account_flags`.
+ */
+export async function setAccountFlagsHandler(c: Context<App>) {
+	const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+		return c.json({ error: 'Expected a JSON body' }, 400)
+	}
+	const { username: rawUsername, accountId: rawAccountId, ...flags } = body
+	const wanted: Partial<AccountFlags> = {}
+	for (const [key, value] of Object.entries(flags)) {
+		if (!(ACCOUNT_FLAGS as readonly string[]).includes(key) || typeof value !== 'boolean') {
+			return c.json({ error: `Unknown flag or non-boolean value: ${key}` }, 400)
+		}
+		wanted[key as AccountFlag] = value
+	}
+	if (Object.keys(wanted).length === 0) {
+		return c.json({ error: `Set at least one of ${ACCOUNT_FLAGS.join(', ')}` }, 400)
+	}
+
+	const username = typeof rawUsername === 'string' ? rawUsername.trim().replace(/^@/, '') : ''
+	const accountId =
+		typeof rawAccountId === 'number' && Number.isInteger(rawAccountId) && rawAccountId > 0
+			? rawAccountId
+			: null
+	// Read first: `updateAccount` creates the row when there is none.
+	const account =
+		username !== ''
+			? await getAccountByUsername(c.env.DB, username)
+			: accountId !== null
+				? await getAccount(c.env.DB, accountId)
+				: undefined
+	if (account === undefined)
+		return c.json({ error: 'Name a player by username or account id' }, 400)
+	if (account === null) {
+		return c.json(
+			{ error: username !== '' ? `No player is called @${username}` : 'No such player' },
+			404
+		)
+	}
+
+	const playerId = account.accountId
+	const before = accountFlags(account)
+	const changed = ACCOUNT_FLAGS.filter((f) => wanted[f] !== undefined && wanted[f] !== before[f])
+	const overrides: Partial<AccountFlags> = {}
+	for (const f of changed) overrides[f] = wanted[f]
+	if (changed.length > 0) await updateAccount(c.env.DB, playerId, overrides)
+
+	await recordPlayerAudit(c, 'set_account_flags', { playerId, ...wanted, changed })
+	logger.info('staff set account flags', { moderatorId: staffId(c), playerId, wanted, changed })
+	return c.json({ accountId: playerId, username: account.username, ...before, ...wanted, changed })
+}
+
+/**
+ * The hand-curated discovery rows (`CURATED_ROWS` in `@repo/domain`: "Featured This Week"
+ * is `staffpicks`, "Rooms We Love" is `inkshowcase`). Each is the Coach's list of rooms that
+ * `lists` serves for `/algorithmiclists/:slug` in stored order. The game has no way to edit
+ * them, so staff do it from `/admin`.
+ */
+function curatedRowKey(slug: CuratedRowSlug) {
+	return {
+		creatorAccountId: CURATED_ROW_OWNER,
+		type: CURATED_ROW_TYPE,
+		name: CURATED_ROWS[slug].name,
+		accessibility: 1,
+	}
+}
+
+/** D1 binds at most 100 parameters, and `getRoomsByIds` binds one per id. */
+export const MAX_CURATED_ROW_ROOMS = 50
+
+/** A row's rooms with enough of each to show it; ids whose room is gone are kept and flagged. */
+async function curatedRowView(db: D1Database, itemIds: string[]) {
+	const ids = itemIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+	const rooms = new Map(
+		(await getRoomsByIds(db, ids)).map((room) => [Number(room.RoomId), room] as const)
+	)
+	return {
+		rooms: itemIds.map((itemId) => {
+			const room = rooms.get(Number(itemId))
+			return {
+				roomId: Number(itemId),
+				name: typeof room?.Name === 'string' ? room.Name : null,
+				imageName: typeof room?.ImageName === 'string' ? room.ImageName : null,
+				accessibility: typeof room?.Accessibility === 'number' ? room.Accessibility : null,
+				missing: room === undefined,
+			}
+		}),
+	}
+}
+
+/** Every curated row the editor offers, in display order. */
+export function listCuratedRowsHandler(c: Context<App>) {
+	return c.json({
+		rows: Object.entries(CURATED_ROWS).map(([slug, row]) => ({ slug, title: row.title })),
+	})
+}
+
+/** One curated row's rooms, in row order. Empty before anyone has set them. */
+export async function getCuratedRowHandler(c: Context<App>) {
+	const slug = c.req.param('slug') ?? ''
+	if (!isCuratedRowSlug(slug)) return c.json({ error: 'No curated row by that name' }, 404)
+	const key = curatedRowKey(slug)
+	const list = await getPlayerList(c.env.DB, key.creatorAccountId, key.type, key.name)
+	return c.json(await curatedRowView(c.env.DB, list?.ItemIds ?? []))
+}
+
+/**
+ * Replace a curated row's rooms: `{ roomIds: number[] }`, in the order the row should show
+ * them. One write covers add, remove and reorder. Every id must name an existing room — a
+ * typo would otherwise sit in the row as a tile the client can't resolve.
+ */
+export async function setCuratedRowHandler(c: Context<App>) {
+	const slug = c.req.param('slug') ?? ''
+	if (!isCuratedRowSlug(slug)) return c.json({ error: 'No curated row by that name' }, 404)
+	const body = (await c.req.json().catch(() => null)) as { roomIds?: unknown } | null
+	if (body === null || typeof body !== 'object' || !Array.isArray(body.roomIds)) {
+		return c.json({ error: 'Expected a JSON body with a `roomIds` array' }, 400)
+	}
+	const roomIds = [...new Set(body.roomIds)]
+	if (!roomIds.every((id): id is number => Number.isSafeInteger(id) && (id as number) > 0)) {
+		return c.json({ error: 'Every room id must be a positive integer' }, 400)
+	}
+	if (roomIds.length > MAX_CURATED_ROW_ROOMS) {
+		return c.json({ error: `At most ${MAX_CURATED_ROW_ROOMS} rooms per row` }, 400)
+	}
+	const found = new Set((await getRoomsByIds(c.env.DB, roomIds)).map((r) => Number(r.RoomId)))
+	const unknown = roomIds.filter((id) => !found.has(id))
+	if (unknown.length > 0) {
+		return c.json({ error: `No room has id ${unknown.join(', ')}` }, 404)
+	}
+
+	const key = curatedRowKey(slug)
+	const before = await getPlayerList(c.env.DB, key.creatorAccountId, key.type, key.name)
+	const list = await setListItems(c.env.DB, key, roomIds.map(String))
+
+	await recordPlayerAudit(c, 'set_curated_row', {
+		row: slug,
+		roomIds,
+		previous: (before?.ItemIds ?? []).map(Number),
+	})
+	logger.info('staff set a curated row', {
+		moderatorId: staffId(c),
+		row: slug,
+		count: roomIds.length,
+	})
+	return c.json(await curatedRowView(c.env.DB, list.ItemIds))
 }
