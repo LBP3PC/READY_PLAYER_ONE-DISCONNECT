@@ -2116,41 +2116,39 @@ const app = new Hono<App>()
 		}),
 		async (c) => {
 			const id = await authedId(c)
-			if (id !== null) {
-				const loginLock = await readLoginLock(c)
-				if (loginLock !== undefined) {
-					const presence = await getPresence<RoomInstance>(c.env.DB, id)
-					if (presence) {
-						presence.loginLock = loginLock
-						// Login preserves presence: keep whatever room it already names. The
-						// load-in path below fills in the dorm when it has none.
-						await setPresence(c.env.DB, presence)
-					} else {
-						// No live presence yet: seed the session lock with NO room, for the same
-						// reason. matchmake/dorm is what establishes the room from here.
-						const account = await getAccount(c.env.DB, id)
-						await setPresence(c.env.DB, {
-							accountId: id,
-							roomInstance: null,
-							statusVisibility: 0,
-							deviceClass: account?.deviceClass ?? 0,
-							vrMovementMode: 1,
-							platform: account?.platform ?? 0,
-							appVersion: (await callerVersion(c)) ?? GAME_VERSION,
-							loginLock,
-						})
-					}
+			if (id === null) return c.json({ errorCode: 0 })
+
+			// The one presence read of this route: the lock is recorded INTO it, and the room
+			// it already names decides whether load-in needs a dorm below.
+			const presence = await getPresence<RoomInstance>(c.env.DB, id)
+			const loginLock = await readLoginLock(c)
+			if (loginLock !== undefined) {
+				if (presence) {
+					// Login preserves presence: keep whatever room it already names.
+					presence.loginLock = loginLock
+					await setPresence(c.env.DB, presence)
+				} else {
+					// No live presence yet: seed the session lock with NO room. The dorm below
+					// is what gives the session its first Photon room.
+					const account = await getAccount(c.env.DB, id)
+					await setPresence(c.env.DB, {
+						accountId: id,
+						roomInstance: null,
+						statusVisibility: 0,
+						deviceClass: account?.deviceClass ?? 0,
+						vrMovementMode: 1,
+						platform: account?.platform ?? 0,
+						appVersion: (await callerVersion(c)) ?? GAME_VERSION,
+						loginLock,
+					})
 				}
 			}
-			// The 2023 client never calls matchmake/dorm on load-in — it joins the room
-			// the heartbeat reports. Give it the player's dorm here, exactly as the
-			// load-in path always did, so a session always starts with a Photon room.
-			if (id !== null) {
-				const live = await getPresence<RoomInstance>(c.env.DB, id)
-				if (!live?.roomInstance) {
-					const instance = await playerDormInstance(c, id)
-					await enterRoom(c, id, instance)
-				}
+			// Load-in needs a room, and the client loads the one the presence names: a player
+			// with none enters their dorm here, so every session starts with a Photon room.
+			// (A client that answers a LATER presence update with `matchmake/dorm` gets a new
+			// session then; this one is what load-in itself joins.)
+			if (!presence?.roomInstance) {
+				await enterRoom(c, id, await playerDormInstance(c, id))
 			}
 			return c.json({ errorCode: 0 })
 		}
