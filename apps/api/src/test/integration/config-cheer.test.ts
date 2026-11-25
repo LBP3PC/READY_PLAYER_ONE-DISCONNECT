@@ -502,15 +502,18 @@ describe('public endpoints: config, reputation and cheers', () => {
 		// -1 (`None`) unpins, read back as 0.
 		expect(await (await pin('-1', '7140')).json()).toEqual({ Success: true, Message: null })
 		expect(await getReputation(env.DB, 7140)).toMatchObject({ SelectedCheer: 0 })
-		// A category the picker offers but we hold no counter for — the built-in Rec Room
-		// badge — pins too, and reads back exactly as sent. Pinning is display: its counter
-		// stays 0, and only CHEERING is restricted to the counted categories. The picker's
-		// ordinals are not all small: the Rec Room badge posts 9000, so a bound of 1000
-		// answered `{ Success: false }` and the click silently did nothing.
+		// A category the picker offers but we hold no counter for pins too, and reads back
+		// exactly as sent. Pinning is display: its counter stays 0, and only CHEERING is
+		// restricted to the counted categories.
 		expect(await (await pin('7', '7140')).json()).toEqual({ Success: true, Message: null })
 		expect(await getReputation(env.DB, 7140)).toMatchObject({ SelectedCheer: 7 })
-		expect(await (await pin('9000', '7140')).json()).toEqual({ Success: true, Message: null })
-		expect(await getReputation(env.DB, 7140)).toMatchObject({ SelectedCheer: 9000 })
+		// The employee badge (9000) is the one gated category: it is staff-only, so a plain
+		// player's click is refused and the pin stays where it was.
+		expect(await (await pin('9000', '7140')).json()).toEqual({
+			Success: false,
+			Message: 'Developer access is required for the employee badge',
+		})
+		expect(await getReputation(env.DB, 7140)).toMatchObject({ SelectedCheer: 7 })
 		// Outside the picker's range: refused, and the pin stays where it was.
 		expect(await (await pin('100001', '7140')).json()).toEqual({
 			Success: false,
@@ -520,7 +523,7 @@ describe('public endpoints: config, reputation and cheers', () => {
 			Success: false,
 			Message: 'CheerCategory is not a cheer category',
 		})
-		expect(await getReputation(env.DB, 7140)).toMatchObject({ SelectedCheer: 9000 })
+		expect(await getReputation(env.DB, 7140)).toMatchObject({ SelectedCheer: 7 })
 		expect(await pin('0', '7140').then((r) => r.status)).toBe(200)
 		expect(
 			(
@@ -774,7 +777,7 @@ describe('public endpoints: config, reputation and cheers', () => {
 		const res = await exports.default.fetch(`${ORIGIN}/api/config/v2`)
 		expect(res.status).toBe(200)
 		const config = (await res.json()) as { RoomKeyConfig: { MaxKeysPerRoom: number } }
-		expect(config.RoomKeyConfig).toEqual({ MaxKeysPerRoom: 10 })
+		expect(config.RoomKeyConfig).toEqual({ MaxKeysPerRoom: 50 })
 	})
 
 	test('the level rewards match the published reward table', async () => {
@@ -826,6 +829,76 @@ describe('public endpoints: config, reputation and cheers', () => {
 		})
 		expect(res.status).toBe(200)
 		expect(await res.json()).toEqual([])
+	})
+
+
+	test('GET /api/gameconfigs/v1/all enables world-marker beacons for every newer-client account', async () => {
+		for (const version of ['20260323.14', '20250718.01']) {
+			for (const accountId of ['42', '43']) {
+				const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
+					headers: await bearer(accountId, undefined, version),
+				})
+				const entries = (await res.json()) as Array<{
+					Key: string
+					Value: string
+					ActiveExperiments: string | null
+				}>
+				const configs = Object.fromEntries(entries.map((entry) => [entry.Key, entry]))
+				for (const key of [
+					'BeaconMVPEnabled',
+					'AllowVRPlayerBeaconControls',
+					'ReceiveAnnouncement',
+				]) {
+					expect(configs[`Retention.Coordinate.${key}`]).toMatchObject({
+						Value: 'true',
+						ActiveExperiments: null,
+					})
+				}
+				expect(configs['Retention.Coordinate.BeaconDurationS']).toMatchObject({
+					Value: '8',
+					ActiveExperiments: null,
+				})
+				expect(configs['Retention.Coordinate.BeaconBeaconDurationS']).toBeUndefined()
+				expect(
+					entries.some(
+						(entry) =>
+							entry.Key.startsWith('Retention.Coordinate.') &&
+							entry.ActiveExperiments?.includes('retention_2024q4_coordinate_')
+					)
+				).toBe(false)
+			}
+		}
+	})
+
+	test('GET /api/gameconfigs/v1/all enables only the 2026 Roomie companion', async () => {
+		for (const version of ['20260323.14', '20250718.01']) {
+			const res = await exports.default.fetch(`${ORIGIN}/api/gameconfigs/v1/all`, {
+				headers: await bearer('42', undefined, version),
+			})
+			expect(res.status).toBe(200)
+			const entries = (await res.json()) as Array<{ Key: string; Value: string }>
+			const configs = Object.fromEntries(entries.map((entry) => [entry.Key, entry.Value]))
+			expect(configs['RoomieAI.System.Enabled']).toBe(version === '20260323.14' ? 'true' : 'False')
+			expect(configs['RoomieAI.SupportNoAIMode']).toBe('true')
+			expect(configs['RoomieAI.SupportLowEnergyMode']).toBe('true')
+			expect(entries.filter((entry) => entry.Key === 'RoomieAI.System.Enabled')).toHaveLength(1)
+		}
+	})
+
+	test('employee badge is selectable only by a verified developer and remains a pin, not a giveable cheer', async () => {
+		const pin = async (roles: string[]) =>
+			exports.default.fetch(`${ORIGIN}/api/PlayerCheer/v1/SetSelectedCheer`, {
+				method: 'POST',
+				headers: await bearer('7145', roles),
+				body: new URLSearchParams({ CheerCategory: '9000' }),
+			})
+		expect(await (await pin(['gameClient'])).json()).toMatchObject({ Success: false })
+		expect((await getReputation(env.DB, 7145)).SelectedCheer).toBe(0)
+		expect(await (await pin(['developer'])).json()).toMatchObject({ Success: true })
+		expect((await getReputation(env.DB, 7145)).SelectedCheer).toBe(9000)
+		expect(
+			await (await cheer({ PlayerIdTo: '7146', CheerCategory: '9000' }, '7145')).json()
+		).toMatchObject({ Success: false })
 	})
 
 })

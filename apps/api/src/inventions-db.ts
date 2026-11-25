@@ -1570,7 +1570,14 @@ export async function getInventionVersionByRawId(
 			}
 		}
 	}
-	return invention.CurrentVersion
+	// Studio prefab bundles must load before the version's objects decode, including in a room
+	// that never loaded the source room's assets — the same projection {@link
+	// getInventionVersion} makes, so the raw-id path does not drop it.
+	return {
+		...invention.CurrentVersion,
+		ReferencedInventions: invention.ReferencedInventions,
+		ReferencedUnityAssetIds: invention.ReferencedUnityAssetIds ?? [],
+	}
 }
 
 /**

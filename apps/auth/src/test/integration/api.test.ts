@@ -2072,6 +2072,33 @@ describe('auth worker routes', () => {
 		expect((await link(token, 'test-bridge', '87654321-4321-4321-9321-cba987654321')).status).toBe(409)
 	})
 
+	test('site developer check requires the bridge and a linked developer account', async () => {
+		env.SITE_BRIDGE_TOKEN = 'test-bridge'
+		const siteId = 'abcdef01-1234-4234-9234-123456789abc'
+		const otherSiteId = 'abcdef02-1234-4234-9234-123456789abc'
+		const check = (id: string, secret: string) => exports.default.fetch(`${ORIGIN}/internal/site/developer`, {
+			method: 'POST', headers: { 'X-Site-Bridge-Token': secret, 'Content-Type': 'application/json' },
+			body: JSON.stringify({ siteUserId: id }),
+		})
+		await seedAccount(9608, 'LinkedDeveloper')
+		await updateAccount(env.DB, 9608, { isDeveloper: true })
+		const token = await generateToken('9608', '', 0, 'test-signing-key')
+		const link = await exports.default.fetch(`${ORIGIN}/internal/site/link`, {
+			method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Site-Bridge-Token': 'test-bridge', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ siteUserId: siteId }),
+		})
+		expect(link.status).toBe(200)
+		expect((await check(siteId, 'wrong')).status).toBe(401)
+		expect((await check('not-a-uuid', 'test-bridge')).status).toBe(400)
+		expect(await (await check(otherSiteId, 'test-bridge')).json()).toEqual({ developer: false })
+		let res = await check(siteId, 'test-bridge')
+		expect(res.headers.get('Cache-Control')).toBe('no-store')
+		expect(await res.json()).toEqual({ developer: true })
+		await updateAccount(env.DB, 9608, { isDeveloper: false })
+		res = await check(siteId, 'test-bridge')
+		expect(await res.json()).toEqual({ developer: false })
+	})
+
 	test('POST /account/me/changepassword 401s without a token', async () => {
 		const res = await changePassword('oldPassword=&newPassword=secret123')
 		expect(res.status).toBe(401)

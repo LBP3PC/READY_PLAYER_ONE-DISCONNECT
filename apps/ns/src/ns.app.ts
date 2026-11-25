@@ -31,4 +31,12 @@ const app = new Hono<App>()
 	// Endpoints document, derived from the deploy-time base domain.
 	.get('/', (c) => c.json(buildEndpoints(c.env.DOMAIN, c.env.SUBDOMAINS)))
 
+	// Le client interroge le name server sur le chemin que SA build embarque (il varie
+	// selon la version) : demandé autre chose que `/`, il recevait un 404 et le jeu
+	// s'arrêtait sur « RecNet name server query failed (error code: summer) ». Ce document
+	// est public et ne contient aucun secret, donc tout chemin et toute méthode le
+	// renvoient plutôt qu'une erreur — un name server qui répond vaut mieux qu'un jeu
+	// qui ne démarre pas.
+	.all('*', (c) => c.json(buildEndpoints(c.env.DOMAIN, c.env.SUBDOMAINS)))
+
 export default app

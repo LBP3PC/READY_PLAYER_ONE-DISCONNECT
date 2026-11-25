@@ -1,7 +1,7 @@
 import { exports } from 'cloudflare:workers'
 import { expect } from 'vitest'
 import { adminSecretsStore, env } from 'cloudflare:test'
-import { AUDIT_LOG_SCHEMA_DDL, IMAGE_SCHEMA_DDL, INVENTORY_INVENTION_SCHEMA_DDL, NOTIFICATION_SCHEMA_DDL, OUTFIT_SCHEMA_DDL, PRESENCE_SCHEMA_DDL, PROGRESSION_SCHEMA_DDL, RELATIONSHIP_SCHEMA_DDL, ROOM_INSTANCE_SCHEMA_DDL, ROOM_SCHEMA_DDL, seedRoomWithSubRooms, SUBROOM_SCHEMA_DDL } from '@repo/domain'
+import { ACCOUNT_IP_SCHEMA_DDL, AUDIT_LOG_SCHEMA_DDL, IMAGE_SCHEMA_DDL, INVENTORY_INVENTION_SCHEMA_DDL, NOTIFICATION_SCHEMA_DDL, OUTFIT_SCHEMA_DDL, PRESENCE_SCHEMA_DDL, PROGRESSION_SCHEMA_DDL, RELATIONSHIP_SCHEMA_DDL, ROOM_INSTANCE_SCHEMA_DDL, ROOM_SCHEMA_DDL, seedRoomWithSubRooms, SUBROOM_SCHEMA_DDL } from '@repo/domain'
 import '../../../api.app'
 import { PLATFORM_SCHEMA_DDL } from '../../../../../auth/src/platform-db'
 import { SCHEMA_DDL as MESSAGE_SCHEMA_DDL } from '../../../../../chat/src/message-db'
@@ -68,6 +68,9 @@ const TEST_ROOMS = [
 export async function setupSchema(): Promise<void> {
 	// Seed the shared JWT signing key into the local Secrets Store so .get() resolves.
 	await adminSecretsStore(env.JWT_SECRET).create('test-signing-key')
+	// Every address an account has been seen from (owned by auth) — the ban-evasion IP arm
+	// reads it beside the blob's two fields.
+	for (const stmt of ACCOUNT_IP_SCHEMA_DDL) await env.DB.prepare(stmt).run()
 	// The rooms worker's schema (room + interaction) — reading a room aggregates its
 	// cheer/favorite Stats from `interaction`, so both tables have to be here.
 	for (const stmt of ROOM_SCHEMA_DDL) await env.DB.prepare(stmt).run()

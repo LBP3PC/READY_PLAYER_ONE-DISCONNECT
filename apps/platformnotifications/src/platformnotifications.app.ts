@@ -35,7 +35,7 @@ const NOTIFICATION_CATEGORIES = [
 		CategoryId: 2,
 		Importance: 0,
 		Name: 'Friends',
-		Description: 'Friend requests and friend activity [STUB — recflare sends no notifications yet]',
+		Description: 'Friend requests and friend activity [STUB — Rec Blue sends no notifications yet]',
 		IsMuteable: true,
 	},
 ]

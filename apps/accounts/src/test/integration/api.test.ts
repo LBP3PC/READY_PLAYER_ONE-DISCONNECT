@@ -95,7 +95,8 @@ describe('public endpoints', () => {
 			accountId: 123,
 			username: 'Player123',
 			displayName: 'Player123',
-			profileImage: 'DefaultProfileImage.jpg',
+			// Aucune image de profil imposée : un compte sans photo n'en a pas.
+			profileImage: '',
 		})
 	})
 
@@ -1066,6 +1067,11 @@ describe('auth-gated endpoints', () => {
 			'GET /accountprivacysettings/{id}',
 			'GET /emojiConfig/whitelistedEmojis',
 			'GET /parentalcontrol/me',
+			'GET /role/developer',
+			'GET /role/developer/{id}',
+			'GET /role/moderator',
+			'GET /role/moderator/{id}',
+			'GET /role/screenshare/{id}',
 			'POST /account/bulk',
 			'POST /account/create',
 			'POST /account/me/email',

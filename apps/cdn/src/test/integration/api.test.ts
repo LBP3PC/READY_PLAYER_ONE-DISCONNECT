@@ -155,9 +155,14 @@ describe('cdn endpoints', () => {
 		expect(Array.isArray(await res.json())).toBe(true)
 	})
 
-	test('GET /sigs/:sigName 404s when the blob is absent', async () => {
+	test('GET /sigs/:sigName answers a stub when the blob is absent', async () => {
+		// A 404 here is a hard "Failed to download" client-side and stops the boot data
+		// load at half: the client asks for signature names compiled into the build, and
+		// nothing verifies their bytes.
 		const res = await exports.default.fetch(`${ORIGIN}/sigs/does-not-exist`)
-		expect(res.status).toBe(404)
+		expect(res.status).toBe(200)
+		expect(res.headers.get('content-type')).toBe('application/octet-stream')
+		expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array(256))
 	})
 
 	test('GET /sigs/:sigName streams the blob from R2 as octet-stream', async () => {

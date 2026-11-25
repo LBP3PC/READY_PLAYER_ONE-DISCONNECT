@@ -1,22 +1,24 @@
 /**
- * The weekly challenge rotation, generated from the calendar week rather than authored.
+ * The challenge rotation, generated from a three-day period rather than authored.
  *
- * A week's rotation is a pure function of which week it is: the same five challenges, the
+ * A rotation is a pure function of which period it is: the same five challenges, the
  * same window and the same gift for every player, recomputed identically by every isolate
  * and every request. That is not a nicety — `challenge_status` rows are scoped by
  * `ChallengeMapId` and the gift threshold counts completions against `Challenges`, so two
- * callers who disagreed about what this week holds would disagree about who has finished it.
+ * callers who disagreed about what this rotation holds would disagree about who has finished it.
  * Everything here therefore hangs off {@link rotationIndex} and a seeded PRNG; nothing calls
- * `Math.random()` or reads the clock except to work out which week it is.
+ * `Math.random()` or reads the clock except to work out which rotation it is.
  *
  * The client evaluates the rule trees and the server never does (see
  * .agents/skills/weekly-challenge-config/SKILL.md), so a generated tree is a specification
  * handed to a client that fails SILENTLY when it's malformed. Everything emitted here is
- * therefore built from the three idioms that are pinned by captured live data or by a
- * rotation this server has already served — no lib-only node types, no invented fields.
+ * therefore built from idioms that are pinned by captured live data or by a rotation this
+ * server has already served — no lib-only node types, no invented fields. Six of them are in
+ * use: two that hinge on the end of a game (`games`, `win`) and four counters over a single
+ * `ct:6` event (`ai`, `players`, `tools`, `score`).
  *
  * `static/weekly-challenge.json` still ships, and still wins: a non-empty `Challenges` array
- * there PINS the week to that hand-authored rotation and skips generation entirely, which is
+ * there PINS the rotation to that hand-authored one and skips generation entirely, which is
  * how a debug or event rotation gets served without a code change. When it is empty the file
  * supplies only the parts generation doesn't own — the fallback gift name, the theme string,
  * and `CompletedRequired`.
@@ -24,9 +26,15 @@
 
 import weeklyChallenge from '../static/weekly-challenge.json'
 
-/** Rec Room's weekly reset: Wednesday 21:00 UTC, the boundary both captured rotations sit on. */
+/**
+ * The rotation's epoch: Rec Room's own reset hour, 21:00 UTC.
+ * The period is THREE days, not a week: the reward skin, the challenge list and the
+ * `ChallengeMapId` all roll over together every three days, so the dorm's weekly-challenge
+ * panel shows a different skin and a different set of challenges every three days. Changing
+ * the period alone is enough — everything here is derived from `rotationIndex`.
+ */
 const ROTATION_EPOCH_MS = Date.UTC(2020, 0, 1, 21, 0, 0)
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000
+const ROTATION_MS = 3 * 24 * 60 * 60 * 1000
 
 /**
  * Where generated `ChallengeMapId`s start. Hand-authored rotations have used small ids (the
@@ -36,25 +44,35 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000
  */
 const CHALLENGE_MAP_ID_BASE = 1000
 
-/** How many challenges a week publishes. Five is the captured rotation's size, and what the three-of-five gift threshold is written against. */
+/** How many challenges one rotation publishes. Five is the captured rotation's size, and what the three-of-five gift threshold is written against. */
 const CHALLENGES_PER_ROTATION = 5
 
 /**
- * How many challenges of one kind a week may hold. Five slots over three kinds with a cap of
- * two guarantees every kind appears, so no week is five variations of "finish some games".
+ * How many challenges of one kind a week may hold. Five slots over six kinds with a cap of
+ * two keeps a week from being five variations of "finish some games" — two slots is the most
+ * one flavour may take, so the other three always come from somewhere else.
  */
 const MAX_PER_KIND = 2
 
-/** `ct:6` event ids — `ChallengeEventTypes`. Only the two the captured/served trees use. */
+/**
+ * `ct:6` event ids — `ChallengeEventTypes`, from the skill doc's table (the same enum the
+ * captured rotations were read against). Only the events a generated tree counts appear here.
+ */
 const EVENT_GAME_END = 2
+const EVENT_ELIMINATED_PLAYER = 4
 const EVENT_ELIMINATED_AI = 5
+const EVENT_PICKED_UP_TOOL = 6
+const EVENT_SCORE = 7
 
 /** The targets each kind counts to. Fixed rather than rolled: a week should vary in WHAT it asks, not in how much. */
 const GAMES_TARGET = 5
 const AI_TARGET = 10
+const PLAYERS_TARGET = 10
+const TOOLS_TARGET = 25
+const SCORE_TARGET = 5
 
 /** What a challenge asks for. Each maps to one proven `Config` idiom and one line of copy. */
-type ChallengeKind = 'games' | 'win' | 'ai'
+type ChallengeKind = 'games' | 'win' | 'ai' | 'players' | 'tools' | 'score'
 
 /**
  * A room the generator may name, keyed by the scene(s) its games run in.
@@ -145,7 +163,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Paintball: Clear Cut',
 		link: '^Paintball.Clearcut',
 		scenes: ['380d18b5-de9c-49f3-80f7-f4a95c1de161'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'PaintballVR/Clearcut, Clearcut/Home',
 	},
 	{
@@ -153,7 +171,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Paintball: River',
 		link: '^Paintball.River',
 		scenes: ['e122fe98-e7db-49e8-a1b1-105424b6e1f0'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'PaintballVR/River, River/Home',
 	},
 	{
@@ -161,7 +179,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Paintball: Homestead',
 		link: '^Paintball.Homestead',
 		scenes: ['a785267d-c579-42ea-be43-fec1992d1ca7'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'PaintballVR/Homestead, Homestead/Home',
 	},
 	{
@@ -169,7 +187,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Paintball: Quarry',
 		link: '^Paintball.Quarry',
 		scenes: ['ff4c6427-7079-4f59-b22a-69b089420827'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'PaintballVR/Quarry, Quarry/Home',
 	},
 	{
@@ -177,7 +195,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Paintball: Spillway',
 		link: '^Paintball.Spillway',
 		scenes: ['58763055-2dfb-4814-80b8-16fac5c85709'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'PaintballVR/Spillway, Spillway/Home',
 	},
 	{
@@ -193,7 +211,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Soccer',
 		link: '^Soccer',
 		scenes: ['6d5eea4b-f069-4ed0-9916-0e2f07df0d03'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'score'],
 		shares: 'Stadium/Home',
 	},
 	{
@@ -201,7 +219,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Laser Tag: Hangar',
 		link: '^LaserTag.Hangar',
 		scenes: ['239e676c-f12f-489f-bf3a-d4c383d692c3'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'Hangar/Home',
 	},
 	{
@@ -209,7 +227,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Laser Tag: CyberJunk City',
 		link: '^LaserTag.CyberJunkCity',
 		scenes: ['9d6456ce-6264-48b4-808d-2d96b3d91038'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players'],
 		shares: 'LaserTagCyberJunk/Home, CyberJunkCity/Home',
 	},
 	{
@@ -217,21 +235,21 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Paddleball',
 		link: '^Paddleball',
 		scenes: ['d89f74fa-d51e-477a-a425-025a891dd499'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'score'],
 	},
 	{
 		key: 'FrontierSolos',
 		name: 'Rec Royale: Solos',
 		link: '^RecRoyaleSolos',
 		scenes: ['b010171f-4875-4e89-baba-61e878cd41e1'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players', 'tools'],
 	},
 	{
 		key: 'FrontierSquads',
 		name: 'Rec Royale: Squads',
 		link: '^RecRoyaleSquads',
 		scenes: ['253fa009-6e65-4c90-91a1-7137a56a267f'],
-		kinds: ['games', 'win'],
+		kinds: ['games', 'win', 'players', 'tools'],
 	},
 
 	// Rooms where finishing is the whole ask — "winning" one of these isn't a thing the
@@ -241,7 +259,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Bowling',
 		link: '^Bowling',
 		scenes: ['ae929543-9a07-41d5-8ee9-dbbee8c36800'],
-		kinds: ['games'],
+		kinds: ['games', 'score'],
 		shares: 'BowlingAlley/Home',
 	},
 	{
@@ -249,7 +267,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Disc Golf: Lake',
 		link: '^DiscGolfLake',
 		scenes: ['f6f7256c-e438-4299-b99e-d20bef8cf7e0'],
-		kinds: ['games'],
+		kinds: ['games', 'score'],
 		shares: 'Lake/Home',
 	},
 	{
@@ -257,7 +275,7 @@ const CHALLENGE_ROOMS: ChallengeRoom[] = [
 		name: 'Disc Golf: Propulsion',
 		link: '^DiscGolfPropulsion',
 		scenes: ['d9378c9f-80bc-46fb-ad1e-1bed8a674f55'],
-		kinds: ['games'],
+		kinds: ['games', 'score'],
 		shares: 'PropulsionTestRange/Home',
 	},
 	{
@@ -350,11 +368,11 @@ function pinnedRotation(): WeeklyChallengeRotation | null {
 }
 
 /**
- * Which week it is: whole weeks since the epoch, so the value ticks over at Wednesday 21:00
- * UTC and every caller in the same week gets the same number.
+ * Which rotation it is: whole three-day periods since the epoch, so the value ticks over at
+ * 21:00 UTC every third day and every caller in the same rotation gets the same number.
  */
 export function rotationIndex(now: Date): number {
-	return Math.floor((now.getTime() - ROTATION_EPOCH_MS) / WEEK_MS)
+	return Math.floor((now.getTime() - ROTATION_EPOCH_MS) / ROTATION_MS)
 }
 
 /**
@@ -366,12 +384,12 @@ export function rotationMapId(now: Date): number {
 	return pinnedRotation()?.ChallengeMapId ?? CHALLENGE_MAP_ID_BASE + rotationIndex(now)
 }
 
-/** The week's window, as the client's `StartAt`/`EndAt` want it: UTC, but written without a zone. */
+/** The rotation's window, as the client's `StartAt`/`EndAt` want it: UTC, but written without a zone. */
 function rotationWindow(index: number): { StartAt: string; EndAt: string } {
-	const start = ROTATION_EPOCH_MS + index * WEEK_MS
+	const start = ROTATION_EPOCH_MS + index * ROTATION_MS
 	return {
 		StartAt: toLocalIsoString(new Date(start)),
-		EndAt: toLocalIsoString(new Date(start + WEEK_MS)),
+		EndAt: toLocalIsoString(new Date(start + ROTATION_MS)),
 	}
 }
 
@@ -436,6 +454,15 @@ function sceneNode(scenes: string[]) {
  * - `games` — a counter over finished games in the room (`ct:1` + `GameEnd` + scene).
  * - `win` — one finished game in the room that the player won (`ct:0` + `GameEnd` + `won` + scene).
  * - `ai` — a counter over enemies defeated in the room (`ct:1` + `EliminatedAI` + scene).
+ * - `players` — a counter over opponents defeated in the room (`ct:1` + `EliminatedOtherPlayer`).
+ * - `tools` — a counter over tools picked up in the room (`ct:1` + `PickedUpTool`).
+ * - `score` — a counter over scoring events in the room (`ct:1` + `Score`).
+ *
+ * The three newer families change ONE value — the `ct:6` event — and nothing else, which is
+ * the whole point of the counter idiom: the skill doc's own note says counting something
+ * other than finished games means changing that value, and the tree around it is unchanged.
+ * Their targets are lower than the games counter because these events fire several times per
+ * game rather than once.
  */
 function configFor(kind: ChallengeKind, room: ChallengeRoom): unknown {
 	const scene = sceneNode(room.scenes)
@@ -459,6 +486,27 @@ function configFor(kind: ChallengeKind, room: ChallengeRoom): unknown {
 				ipc: false,
 				ctc: [{ ct: 0, ipc: false, wc: [{ ct: 6, vs: [EVENT_ELIMINATED_AI] }, scene] }],
 				t: AI_TARGET,
+			}
+		case 'players':
+			return {
+				ct: 1,
+				ipc: false,
+				ctc: [{ ct: 0, ipc: false, wc: [{ ct: 6, vs: [EVENT_ELIMINATED_PLAYER] }, scene] }],
+				t: PLAYERS_TARGET,
+			}
+		case 'tools':
+			return {
+				ct: 1,
+				ipc: false,
+				ctc: [{ ct: 0, ipc: false, wc: [{ ct: 6, vs: [EVENT_PICKED_UP_TOOL] }, scene] }],
+				t: TOOLS_TARGET,
+			}
+		case 'score':
+			return {
+				ct: 1,
+				ipc: false,
+				ctc: [{ ct: 0, ipc: false, wc: [{ ct: 6, vs: [EVENT_SCORE] }, scene] }],
+				t: SCORE_TARGET,
 			}
 	}
 }
@@ -494,6 +542,21 @@ function copyFor(
 				Description: `Defeat ${AI_TARGET} enemies in ${where}`,
 				Tooltip: `Take out ${AI_TARGET} enemies in ${room.name}. They don't have to be in one run.`,
 			}
+		case 'players':
+			return {
+				Description: `Eliminate ${PLAYERS_TARGET} players in ${where}`,
+				Tooltip: `Knock out ${PLAYERS_TARGET} opponents in ${room.name}. Any game, any session.`,
+			}
+		case 'tools':
+			return {
+				Description: `Pick up ${TOOLS_TARGET} items in ${where}`,
+				Tooltip: `Grab ${TOOLS_TARGET} weapons or tools off the ground in ${room.name}.`,
+			}
+		case 'score':
+			return {
+				Description: `Score ${SCORE_TARGET} times in ${where}`,
+				Tooltip: `Put the ball, the disc or the puck where it counts ${SCORE_TARGET} times in ${room.name}.`,
+			}
 	}
 }
 
@@ -506,6 +569,12 @@ function nameFor(kind: ChallengeKind, room: ChallengeRoom): string {
 			return `Win${room.key}`
 		case 'ai':
 			return `Defeat${AI_TARGET}AI${room.key}`
+		case 'players':
+			return `Eliminate${PLAYERS_TARGET}Players${room.key}`
+		case 'tools':
+			return `PickUp${TOOLS_TARGET}Items${room.key}`
+		case 'score':
+			return `Score${SCORE_TARGET}Times${room.key}`
 	}
 }
 
@@ -525,7 +594,11 @@ interface Candidate {
  * only required to be unique within a rotation, which distinct pairs trivially are.
  *
  * Appending to `CHALLENGE_ROOMS` is safe; INSERTING into the middle renumbers everything
- * after it, so add rooms at the end.
+ * after it, so add rooms at the end. The same goes for a room's `kinds`: new kinds go at the
+ * end of that list, and a kind that should exist for every room only ever gets APPENDED to
+ * the existing ones. Renumbering is not fatal — ids only have to be unique within a rotation
+ * — but it does mean a `challenge_status` row written before the change now names a
+ * different challenge, which is exactly the drift deriving ids from pairs avoids.
  */
 const CANDIDATES: Candidate[] = CHALLENGE_ROOMS.flatMap((room) =>
 	room.kinds.map((kind) => ({ challengeId: 0, kind, room }))
@@ -533,7 +606,7 @@ const CANDIDATES: Candidate[] = CHALLENGE_ROOMS.flatMap((room) =>
 
 /**
  * Pick the week's challenges: shuffle every candidate, then take the first five that keep
- * one room out of two slots and one kind out of three. The relaxation pass exists so the
+ * one room out of two slots and one kind out of `MAX_PER_KIND` slots. The relaxation pass exists so the
  * constraints can never under-deliver a rotation — a short week would quietly lower the gift
  * threshold, since it clamps to what's published.
  */
@@ -562,7 +635,8 @@ function pickChallenges(random: () => number): RotationChallenge[] {
 }
 
 /**
- * The week's gift: one equipment item, drawn from the pool with the week's own seed.
+ * The rotation's gift: one equipment (skin) item, drawn from the pool with the rotation's
+ * own seed — so the skin on the panel changes each time the rotation rolls over.
  *
  * Weekly rewards are equipment — the captured rotation's is a camera skin — so the pool is
  * every sf3 item carrying an `EquipmentModificationGuid`. Drawing from the live catalog

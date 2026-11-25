@@ -2566,8 +2566,10 @@ function StaffPlayerActions({ account, navigate }: { account: PublicAccount; nav
 	const [confirmingDorm, setConfirmingDorm] = useState(false)
 	const [itemId, setItemId] = useState('')
 	const [xp, setXp] = useState('')
+	const [level, setLevel] = useState('')
 	const gift = useAction()
 	const xpGift = useAction()
+	const levelSet = useAction()
 	const itemGift = useAction()
 	const usernameChange = useAction()
 	const clearPassword = useAction()
@@ -2665,11 +2667,49 @@ function StaffPlayerActions({ account, navigate }: { account: PublicAccount; nav
 							</span>
 							<span className="hint">
 								Arrives as a gift box. Levels it crosses count, but don&apos;t pay their level-up
-								rewards.
+								rewards. Up to 100,000 XP per gift.
 							</span>
 						</label>
 						{xpGift.error && <p className="error">{xpGift.error}</p>}
 						{xpGift.done && <p className="ok">{xpGift.done}</p>}
+					</form>
+
+					<form
+						onSubmit={(e) => {
+							e.preventDefault()
+							void levelSet.run(async () => {
+								const res = await call<{ level: number; xp: number }>(`${base}/set-level`, {
+									authed: true,
+									json: { level: Number(level) },
+								})
+								setLevel('')
+								return `@${account.username} is now level ${res.level}, with ${res.xp} XP into it.`
+							})
+						}}
+					>
+						<label>
+							Set level
+							<span className="staff-gift">
+								<input
+									type="number"
+									min={1}
+									step={1}
+									inputMode="numeric"
+									value={level}
+									required
+									onChange={(e) => setLevel(e.target.value)}
+								/>
+								<button type="submit" disabled={levelSet.pending}>
+									{levelSet.pending ? 'Setting…' : 'Set'}
+								</button>
+							</span>
+							<span className="hint">
+								Puts them AT that level, XP into it at 0 — down as well as up. No gift and no
+								level-up reward: nothing was earned. 1 to 140.
+							</span>
+						</label>
+						{levelSet.error && <p className="error">{levelSet.error}</p>}
+						{levelSet.done && <p className="ok">{levelSet.done}</p>}
 					</form>
 
 					<form

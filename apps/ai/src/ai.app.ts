@@ -394,10 +394,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare ai',
+					title: 'REC BLUE ai',
 					version: '1.0.0',
 					description: [
-						'The AI service for recflare, a private-server reimplementation of the Rec Room',
+						'The AI service for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend. The client checks here before offering any of its AI features: Game AI in a',
 						'room, the Roomie assistant, and Maker AI’s usage meter.',
 						'',

@@ -148,10 +148,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare discovery',
+					title: 'REC BLUE discovery',
 					version: '1.0.0',
 					description: [
-						'Discovery page layouts for recflare, a private-server reimplementation of the Rec',
+						'Discovery page layouts for REC BLUE, a private-server reimplementation of the Rec',
 						'Room backend. The client asks this service which sections each of its discovery',
 						'pages shows — Watch home, the play menu and its tabs, the community board, the store',
 						'pages — and draws them in the order given.',

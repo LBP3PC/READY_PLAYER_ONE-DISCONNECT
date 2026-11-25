@@ -365,10 +365,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare img',
+					title: 'REC BLUE img',
 					version: '1.0.0',
 					description: [
-						'Image hosting for recflare, a private-server reimplementation of the Rec Room',
+						'Image hosting for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend. Serves every image the client renders — profile photos, room thumbnails,',
 						'club banners and the photo feed — out of R2, with bundled static assets',
 						'(`static/`) taking precedence over the bucket and `DefaultProfileImage.jpg` served',

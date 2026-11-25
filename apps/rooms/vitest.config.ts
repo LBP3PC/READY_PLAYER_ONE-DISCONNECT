@@ -2,6 +2,16 @@ import { cloudflareTest } from '@cloudflare/vitest-pool-workers'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+	test: {
+		// Requests dispatched into the worker (`SELF.fetch`) get slower the more have run before
+		// them in the same file — a vitest-pool-workers/workerd issue, reproducible in every app:
+		// ~2ms for the first requests of a file, ~3.8s by the tail of a 190-test one. The suite is
+		// split into per-area files, so no isolate serves more than a few hundred requests; the
+		// timeouts are headroom, not a crutch. The hook seeds the schema and the imported rooms
+		// into D1, and several isolates do that at once, which the 10s default does not cover.
+		hookTimeout: 30_000,
+		testTimeout: 30_000,
+	},
 	plugins: [
 		cloudflareTest({
 			wrangler: { configPath: `${__dirname}/wrangler.jsonc` },

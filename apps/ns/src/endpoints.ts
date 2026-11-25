@@ -38,7 +38,13 @@ const SERVICE_SUBDOMAINS = {
 	RoomieIntegrations: 'roomieintegrations',
 	Rooms: 'rooms',
 	Storage: 'storage',
-	Strings: 'strings',
+	// `Strings` used to point at `strings.<domain>`, a host NO worker was ever deployed on:
+	// it does not resolve, so the client's boot fetch for its localisation document died
+	// with "Failed to retrieve strings: An error occurred" and it fell back to the tables in
+	// the build, which lack `Player.Interaction.EMOTES` — the game then warns about that
+	// missing key every few seconds, forever. `strings-cdn` is the worker that serves the
+	// document (`GET /strings`), so both labels name it.
+	Strings: 'strings-cdn',
 	StringsCDN: 'strings-cdn',
 	Studio: 'studio',
 	Thorn: 'thorn',

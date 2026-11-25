@@ -30,10 +30,14 @@ describe('player reports', () => {
 			await bearer()
 		)
 		expect(res.status).toBe(200)
-		// `error` is an empty string, not null — the real service's envelope.
-		expect(await res.json()).toEqual({ success: true, error: '' })
+		// `error` is an empty string, not null — the real service's envelope. `value` is the
+		// stored row, which the website's moderation panel opens the ban dialog on.
+		const body = (await res.json()) as { success: boolean; error: string; value: unknown }
+		expect(body).toMatchObject({ success: true, error: '' })
 
 		const [row] = await getReportsAgainst(env.DB, 205)
+		// The envelope carries the stored row itself, not just a success flag.
+		expect(body.value).toEqual(row)
 		expect(row).toMatchObject({
 			// The reporter is the token's subject, not a body field.
 			reporter_player_id: 42,
@@ -575,7 +579,7 @@ describe('player reports', () => {
 				IsBan: true,
 				// Le motif écrit par l'administration du site nomme le ban.
 				Message: 'Triche',
-				// La ligne d'aide renvoie vers REC BLUE, pas vers le support de Rec Room.
+				// La ligne d'aide renvoie vers Rec Blue, pas vers le support de Rec Room.
 				BottomMessageOverride: 'Pour toute information, contacte-nous sur recblue.net',
 			})
 		})
@@ -633,7 +637,7 @@ describe('player reports', () => {
 			expect(body.error).toBe('')
 			// Le client fait `new Uri(value)` puis l'ouvre : une chaîne qui n'est pas une URI
 			// absolue levait `UriFormatException` au clic. Le bouton ouvre donc le client
-			// mail vers le support REC BLUE, le code en objet.
+			// mail vers le support Rec Blue, le code en objet.
 			expect(body.value).toMatch(
 				/^mailto:support@recblue\.net\?subject=Ban%20appeal%20[A-Z0-9]{8}$/
 			)

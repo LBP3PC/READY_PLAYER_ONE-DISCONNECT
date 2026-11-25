@@ -581,10 +581,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare cdn',
+					title: 'REC BLUE cdn',
 					version: '1.0.0',
 					description: [
-						'Binary asset delivery for recflare, a private-server reimplementation of the Rec',
+						'Binary asset delivery for REC BLUE, a private-server reimplementation of the Rec',
 						'Room backend. Streams the blobs the client downloads while playing — anti-cheat',
 						'signatures, saved room scenes, invention data, generic client uploads and custom',
 						'avatar item assetbundles — out of',

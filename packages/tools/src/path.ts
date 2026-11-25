@@ -4,12 +4,10 @@ import memoizeOne from 'memoize-one'
 import { z } from 'zod'
 
 export const getRepoRoot = memoizeOne(() => {
-	const pnpmLock = z
-		.string()
-		.trim()
-		.startsWith('/')
-		.endsWith('/pnpm-lock.yaml')
-		.parse(find.up('pnpm-lock.yaml'))
+	// `empathic` answers with the host's separators, so on Windows the path is
+	// `C:\\repo\\pnpm-lock.yaml` and the POSIX-only checks below reject it. Only the
+	// filename matters to `path.dirname`, so locate the lockfile rather than shape-checking it.
+	const pnpmLock = z.string().trim().min(1).parse(find.up('pnpm-lock.yaml'))
 	return path.dirname(pnpmLock)
 })
 

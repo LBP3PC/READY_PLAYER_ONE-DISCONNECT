@@ -241,10 +241,10 @@ export function PumpleBossFight() {
             </svg>
         </div>
         {ended && <><div className="rf-boss-end"><div className="rf-boss-panel">
-            <h1 className="rf-boss-title">{view.phase === 'victory' ? 'PUMPLE DEFEATED!' : 'RECFLARE HAS FALLEN'}</h1>
+            <h1 className="rf-boss-title">{view.phase === 'victory' ? 'PUMPLE DEFEATED!' : 'REC BLUE HAS FALLEN'}</h1>
             <p>{view.phase === 'victory' ? 'The pumpkin king crumbles into embers. The vines retreat and Rec Blue is saved!' : 'The vines have consumed the battlefield. Pumple claims Rec Blue...'}</p>
             {view.phase === 'victory' && <p>Waves reached: {view.waves} · Minions defeated: {view.kills} · Bombs remaining: {view.bombs}</p>}
-            {view.phase === 'victory' && <button className="rf-boss-button" onClick={e => { e.stopPropagation(); setActive(false); started.current = false }}>RETURN TO RECFLARE</button>}
+            {view.phase === 'victory' && <button className="rf-boss-button" onClick={e => { e.stopPropagation(); setActive(false); started.current = false }}>RETURN TO Rec Blue</button>}
             {view.phase === 'defeat' && <p>The site will reset after the vines take over...</p>}
         </div></div></>}
     </div>

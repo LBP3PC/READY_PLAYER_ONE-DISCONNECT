@@ -187,10 +187,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare commerce',
+					title: 'REC BLUE commerce',
 					version: '1.0.0',
 					description: [
-						'The store surface for recflare, a private-server reimplementation of the Rec Room',
+						'The store surface for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend: the SKU catalog the client shows and the purchase calls it makes around it.',
 						'',
 						'No money moves here. There is no store integration and no purchase storage, so the',

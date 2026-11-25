@@ -65,6 +65,7 @@ import {
 	giftRoomTokensHandler,
 	giftTokensHandler,
 	giftXpHandler,
+	setLevelHandler,
 	grantPlusHandler,
 	linkedAccountsHandler,
 	listAccountFlagsHandler,
@@ -900,6 +901,9 @@ const app = new Hono<App>()
 	// One id field for a custom avatar item, a skin or a consumable; the kind is resolved here.
 	.post('/api/staff/players/:id/gift-item', requireDeveloper, giftItemHandler)
 	.post('/api/staff/players/:id/gift-xp', requireDeveloper, giftXpHandler)
+	// Where a profile's level has to be a given number instead of an earned one. Developer-only
+	// like the gifts: it changes a player's standing in one write, with nothing spent.
+	.post('/api/staff/players/:id/set-level', requireDeveloper, setLevelHandler)
 	// Everyone standing in a room, across all of its instances.
 	.post('/api/staff/rooms/:roomId/gift-tokens', requireDeveloper, giftRoomTokensHandler)
 	// The admin page's token drop: the same gift to everyone online at once.

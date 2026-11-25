@@ -51,7 +51,6 @@ import { censorSwears } from '../../api/src/sanitize'
 // the frames this worker builds are typed by the shapes the client actually parses — a
 // wrong or renamed key (see the `Platform`/`BalanceType` trap) fails the build here.
 import { BalanceAddType, KickReportCategory } from '../../notify/src/notification-payloads'
-import type { ModerationKickPayload } from '../../notify/src/notification-payloads'
 import { NotificationType } from '../../notify/src/notification-types'
 import adCarouselItems from '../static/ad-carousel-items.json'
 import consumableDefinitions from '../static/consumables.json'
@@ -74,17 +73,14 @@ import {
 import {
 	CATALOG_AVATAR_ITEM_COLUMNS,
 	getCatalogItem,
+	getCatalogItemById,
+	getCatalogItemByName,
 	getStoreListings,
 	toCatalogAvatarItem,
 } from './catalog-db'
 // `LEGACY_CLIENT_BUILD` is shared with the storefront generator rather than restated: it picks
 // which store FILE a caller is served here, and is what the generator's help names.
-import {
-	CatalogKind,
-	LEGACY_CLIENT_BUILD,
-	type StoreListing,
-	type StorefrontDump,
-} from './catalog-load'
+import { CatalogKind, LEGACY_CLIENT_BUILD } from './catalog-load'
 import { claimChallengeGift, getChallengeStatuses, recordChallengeProgress } from './challenge-db'
 import { buildRotation, rotationMapId, withWeeklyGift } from './challenge-rotation'
 import {
@@ -94,9 +90,11 @@ import {
 	getConsumables,
 	grantConsumable,
 } from './consumables-db'
+import { dailyStorefront } from './daily-storefront'
 import { grantDiscordRoleGifts } from './discord-role-gift'
 import { getEquipment, grantEquipment, setEquipmentFavorited } from './equipment-db'
 import { clientKnowsSkin } from './equipment-skins'
+import { halloweenCatalog, halloweenIsLive } from './halloween-shop'
 import {
 	getOwnedCustomAvatarItems,
 	grantCustomAvatarItem,
@@ -268,8 +266,6 @@ import {
 	upsertRoomOffer,
 } from './room-offer-db'
 import { getRoomPurchasables } from './room-purchasables-db'
-import { halloweenCatalog, halloweenIsLive } from './halloween-shop'
-import { dailyStorefront } from './daily-storefront'
 import { basePriceListings, basePriceStorefront } from './storefront-pricing'
 import {
 	addWishlistItem,
@@ -287,6 +283,7 @@ import type {
 	BalanceResponsePayload,
 	ConsumableMappingPayload,
 	LocalRoomKeyPayload,
+	ModerationKickPayload,
 	PurchaseBalanceModificationPayload,
 	RoomBoostCountUpdatedPayload,
 	RoomBoostedPayload,
@@ -294,6 +291,7 @@ import type {
 } from '../../notify/src/notification-payloads'
 import type { Avatar } from './avatar-db'
 import type { CatalogAvatarItemRow, CatalogRow } from './catalog-db'
+import type { StorefrontDump, StoreListing } from './catalog-load'
 import type {
 	ChallengeGiftBlock,
 	EquipmentGift,
@@ -1127,7 +1125,7 @@ const STUB_SUBSCRIPTION_ID = 1
  */
 function plusSubscription(accountId: number, until: string | null = null) {
 	const now = new Date()
-	// La date vient du SITE quand il en a une : recblue.net vend REC BLUE Plus avec sa date
+	// La date vient du SITE quand il en a une : recblue.net vend Rec Blue Plus avec sa date
 	// de fin, et la page d'abonnement du jeu doit afficher CETTE date. Sans date connue, on
 	// retombe sur « dans un an » (arithmétique calendaire : pas d'expiration surprise).
 	const expires =
@@ -1457,7 +1455,7 @@ function storefrontAssetPath(id: string, build: number | null): string {
 }
 
 /**
- * L'item « REC BLUE Plus » — l'abonnement vendu EN TOKENS dans la boutique du jeu.
+ * L'item « Rec Blue Plus » — l'abonnement vendu EN TOKENS dans la boutique du jeu.
  *
  * C'est le seul item du catalogue qui ne donne aucun objet : l'acheter pose le Plus sur le
  * compte de celui qui le reçoit (voir {@link grantRecBluePlus}). Il est ajouté au catalogue
@@ -1490,11 +1488,11 @@ function syntheticStoreItem(
 	price: number,
 	tokens: number
 ): StoreItem {
-	const item = JSON.parse(
-		JSON.stringify(template ?? FALLBACK_STORE_ITEM)
-	) as Record<string, any>
+	const item = JSON.parse(JSON.stringify(template ?? FALLBACK_STORE_ITEM)) as Record<string, any>
 	item.PurchasableItemId = id
-	item.Prices = [{ CurrencyType: CurrencyType.RecCenterTokens, Price: price, StorefrontSaleData: null }]
+	item.Prices = [
+		{ CurrencyType: CurrencyType.RecCenterTokens, Price: price, StorefrontSaleData: null },
+	]
 	item.SubscriberPrices = null
 	const drop = item.GiftDrop as Record<string, any>
 	drop.GiftDropId = id
@@ -1577,21 +1575,22 @@ function recBluePlusItem(template?: StoreItem): StoreItem {
 	return syntheticStoreItem(
 		template,
 		REC_BLUE_PLUS_ITEM_ID,
-		'REC BLUE Plus (30 jours)',
-		'L abonnement REC BLUE Plus pendant 30 jours : tenues réservées au Plus, remise de 10 % et crédits de niveau débloqués.',
+		'Rec Blue Plus (30 jours)',
+		'L abonnement Rec Blue Plus pendant 30 jours : tenues réservées au Plus, remise de 10 % et crédits de niveau débloqués.',
 		REC_BLUE_PLUS_PRICE,
 		0
 	)
 }
 
 /**
- * Ajoute l'item REC BLUE Plus au catalogue de la boutique GÉNÉRALE (storefront 1, et son
+ * Ajoute l'item Rec Blue Plus au catalogue de la boutique GÉNÉRALE (storefront 1, et son
  * équivalent 2025 sous l'id 3). Les autres storefronts — sets d'objets, bundles de tokens —
  * n'en vendent pas.
  */
 function withRecBluePlus(storefront: Storefront, storefrontType: number): Storefront {
 	if (storefrontType !== 1 && storefrontType !== 3) return storefront
-	if (storefront.StoreItems.some((it) => it.PurchasableItemId === REC_BLUE_PLUS_ITEM_ID)) return storefront
+	if (storefront.StoreItems.some((it) => it.PurchasableItemId === REC_BLUE_PLUS_ITEM_ID))
+		return storefront
 	// Hérité d'un item réel de CE catalogue : la forme que ce build sait décoder.
 	const template = storefront.StoreItems[0]
 	return {
@@ -1707,7 +1706,10 @@ async function withRecBlueSkins(
 				a.GiftDrop.FriendlyName.localeCompare(b.GiftDrop.FriendlyName)
 		)
 		const page = storefrontType - SKIN_PAGES[0]
-		return { ...storefront, StoreItems: ordered.filter((_, index) => index % SKIN_PAGES.length === page) }
+		return {
+			...storefront,
+			StoreItems: ordered.filter((_, index) => index % SKIN_PAGES.length === page),
+		}
 	}
 	const byGuid = new Map(all.map((item) => [item.GiftDrop.EquipmentModificationGuid, item]))
 	// Un catalogue qui liste déjà la skin garde SON article, mais prend notre prix : c'est ce
@@ -1760,7 +1762,8 @@ interface RecBlueBundle {
 const REC_BLUE_BUNDLES: Record<number, RecBlueBundle> = {
 	990002: {
 		name: 'Rec Trooper Bundle',
-		tooltip: 'Les cinq sets Rec Trooper complets : casque, gilet et gants (rouge, bleu, jaune, rose, noir).',
+		tooltip:
+			'Les cinq sets Rec Trooper complets : casque, gilet et gants (rouge, bleu, jaune, rose, noir).',
 		price: 38500,
 		tokens: 0,
 		items: [
@@ -1823,12 +1826,12 @@ async function grantRecBlueBundle(
 	accountId: number,
 	bundle: RecBlueBundle
 ): Promise<void> {
-	const message = `REC BLUE : ${bundle.name}`
+	const message = `Rec Blue : ${bundle.name}`
 	const storefront = await loadStorefront(c, 3)
 	for (const name of bundle.items) {
-		const found = storefront?.StoreItems.find((it) => it.GiftDrop.FriendlyName === name)
-		if (found === undefined) continue
-		const granted = await grantGiftDrop(c, accountId, found.GiftDrop, message)
+		const found = await findGiftDropByName(c, storefront, name)
+		if (found === null) continue
+		const granted = await grantGiftDrop(c, accountId, found, message)
 		await pushGiftReceived(c, accountId, granted, message, COACH_ACCOUNT_ID)
 	}
 	if (bundle.tokens > 0) {
@@ -1940,8 +1943,47 @@ async function findStoreItem(
 	if (purchasableItemId === REC_BLUE_PLUS_ITEM_ID) {
 		return recBluePlusItem(storefront?.StoreItems[0])
 	}
-	if (storefront === null) return null
-	return storefront.StoreItems.find((it) => it.PurchasableItemId === purchasableItemId) ?? null
+	const listed = storefront?.StoreItems.find((it) => it.PurchasableItemId === purchasableItemId)
+	if (listed !== undefined) return listed
+	// Le catalogue est l'UNION des deux vitrines servies (voir `legacyOnlyAvatarItemListings`) :
+	// une tenue que seule la vitrine 2023 vend n'est dans aucun `sf3-2025.json`, mais elle est
+	// dans le catalogue et donc achetable ici, au prix de base que `purchasableitems` annonce.
+	//
+	// Réservé à la vitrine générale (3), la seule que le catalogue charge, ET aux builds qui en
+	// sont servis : un client 2023 achète avec les numéros de `sf3.json`, donc résoudre un id
+	// 2025 pour lui achèterait autre chose que ce qu'il a cliqué — d'où le 404 qu'il recevait
+	// déjà. Même bascule que `storefrontAssetPath`, pour la même raison.
+	if (storefrontType !== 3) return null
+	const build = await authedBuild(c)
+	if (build === null || build <= LEGACY_CLIENT_BUILD) return null
+	const row = await getCatalogItemById(c.env.DB, purchasableItemId)
+	if (row?.listing == null) return null
+	return basePriceListings([JSON.parse(row.listing) as StoreItem])[0] ?? null
+}
+
+/**
+ * Le listing qu'un nom désigne, quel que soit le build du demandeur.
+ *
+ * D'abord la vitrine qu'il regarde — c'est elle qui est affichée, et les fichiers 2023 et 2025
+ * numérotent différemment le même article — puis la table `catalog`, qui est l'union des deux
+ * (voir `legacyOnlyAvatarItemListings`). Sans cette seconde étape, un bundle nommant une tenue
+ * que seule la vitrine 2023 vend ne donnerait rien à un joueur de 2025, alors que l'article est
+ * bien au catalogue.
+ */
+async function findGiftDropByName(
+	c: Context<App>,
+	storefront: Storefront | null,
+	name: string
+): Promise<StoreGiftDrop | null> {
+	const listed = storefront?.StoreItems.find((it) => it.GiftDrop.FriendlyName === name)
+	if (listed !== undefined) return listed.GiftDrop
+	const row = await getCatalogItemByName(c.env.DB, name)
+	if (row?.listing == null) return null
+	// La ligne du catalogue porte la page CAPTURÉE, pas le DTO de ce worker : `Context` y est
+	// présent (c'est le champ que `StoreGiftDrop` exige et que le type du listing ne nomme pas),
+	// le reste des champs suit tel quel.
+	const drop = (JSON.parse(row.listing) as StoreListing).GiftDrop
+	return { ...drop, Context: Number(drop.Context ?? 0) } as StoreGiftDrop
 }
 
 /**
@@ -3976,7 +4018,9 @@ const app = new Hono<App>({ strict: false })
 			// A 2023 wardrobe is keyed by item id. Old purchases lack ids entirely and are
 			// returned as 0; duplicates of default items can also appear in the inventory.
 			// Correct only the response, leaving stored inventory and descriptors unchanged.
-			return c.json(build === null || build <= Number(GAME_VERSION) ? legacyWardrobeItems(items) : items)
+			return c.json(
+				build === null || build <= Number(GAME_VERSION) ? legacyWardrobeItems(items) : items
+			)
 		}
 	)
 
@@ -7719,7 +7763,7 @@ const app = new Hono<App>({ strict: false })
 			const path = storefrontAssetPath(id, build)
 			const res = await c.env.ASSETS.fetch(new URL(path, c.req.url))
 			if (!res.ok) return c.notFound()
-			// The REC BLUE Plus subscription and the bundles are not in any `sf*.json` — they
+			// The Rec Blue Plus subscription and the bundles are not in any `sf*.json` — they
 			// are added here too, or the client would list a store they cannot see them in.
 			// Les mêmes prix de base, la même rotation du jour et les mêmes extras que
 			// `loadStorefront` : ce qui est affiché est ce qui est facturé.
@@ -7762,7 +7806,7 @@ const app = new Hono<App>({ strict: false })
 				'price), not the new total. Pushes a StorefrontBalancePurchase socket frame that SETS the',
 				'buyer’s account-wide bucket to the RESULTING total, so the frame, this body and a',
 				'`GET /balance` re-fetch all agree (`Delta` there is display-only).\n\n' +
-				'An item whose `GiftDrop.SubscribersOnly` is true is sold to a Rec Room Plus member only: a',
+					'An item whose `GiftDrop.SubscribersOnly` is true is sold to a Rec Room Plus member only: a',
 				'buyer without Plus is refused with a 403 and nothing is charged, so the Plus-only outfits',
 				'stay Plus-only however the client renders them.',
 			].join(' '),
@@ -7922,7 +7966,7 @@ const app = new Hono<App>({ strict: false })
 				await pushGiftReceived(c, receiverId, granted, message, fromPlayerId, giftContext)
 			}
 
-			// L'item REC BLUE Plus n'est pas un objet : il pose l'abonnement sur le compte qui
+			// L'item Rec Blue Plus n'est pas un objet : il pose l'abonnement sur le compte qui
 			// le reçoit (l'acheteur, ou le joueur à qui il l'offre).
 			if (purchasableItemId === REC_BLUE_PLUS_ITEM_ID) {
 				await grantRecBluePlus(c, receiverId)
@@ -9795,10 +9839,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare econ',
+					title: 'Rec Blue econ',
 					version: '1.0.0',
 					description: [
-						'Avatar and economy endpoints for recflare, a private-server reimplementation of the',
+						'Avatar and economy endpoints for Rec Blue, a private-server reimplementation of the',
 						'Rec Room backend. The client calls these on the `econ` host; many are also served by',
 						'the `api` worker. Storefront catalogs are static assets (`sf{N}.json`); balances,',
 						'inventory, consumables, saved outfits and gift boxes are D1-backed.',
@@ -9858,7 +9902,9 @@ app.post('/api/site/grant', async (c) => {
 		tokens?: number
 		message?: string
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	const tokens = Number(body?.tokens ?? 0)
 	if (username === '' || !Number.isSafeInteger(tokens) || tokens <= 0) {
 		return c.json({ error: 'bad request' }, 400)
@@ -9911,7 +9957,9 @@ app.post('/api/site/debit', async (c) => {
 		username?: string
 		tokens?: number
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	const tokens = Number(body?.tokens ?? 0)
 	if (username === '' || !Number.isSafeInteger(tokens) || tokens <= 0) {
 		return c.json({ error: 'bad request' }, 400)
@@ -9998,8 +10046,8 @@ app.get('/api/site/players', async (c) => {
 			createdAt: row.createdAt,
 			level: row.level,
 			xp: row.xp,
-			likes: row.likes
-		}))
+			likes: row.likes,
+		})),
 	})
 })
 
@@ -10085,7 +10133,7 @@ app.post('/api/site/player-like', async (c) => {
 	return c.json({
 		liked: true,
 		newLike: inserted !== null,
-		likes: await sitePlayerLikes(c.env.DB, account.accountId)
+		likes: await sitePlayerLikes(c.env.DB, account.accountId),
 	})
 })
 
@@ -10229,8 +10277,8 @@ app.get('/api/site/photos', async (c) => {
 			image: row.image,
 			username: usernames.get(row.player) ?? `Player${row.player}`,
 			room: roomNames.get(row.room) ?? null,
-			takenAt: row.takenAt
-		}))
+			takenAt: row.takenAt,
+		})),
 	})
 })
 
@@ -10244,7 +10292,7 @@ app.get('/api/site/room-online', async (c) => {
 
 	const players = await countPlayersByRoom(c.env.DB)
 	return c.json({
-		rooms: [...players].map(([id, count]) => ({ id, players: count }))
+		rooms: [...players].map(([id, count]) => ({ id, players: count })),
 	})
 })
 
@@ -10265,12 +10313,12 @@ app.get('/api/site/room-stats', async (c) => {
 			id: row.id,
 			visits: row.visits ?? 0,
 			cheers: row.cheers ?? 0,
-			favorites: row.favorites ?? 0
-		}))
+			favorites: row.favorites ?? 0,
+		})),
 	})
 })
 
-// ---- REC BLUE Plus et bannissements pilotés par le site ---------------------
+// ---- Rec Blue Plus et bannissements pilotés par le site ---------------------
 // Le site vend Plus AVEC une date de fin et bannit des joueurs depuis son panneau
 // d'administration ; les deux arrivent ici par le même jeton partagé, jamais du navigateur.
 app.post('/api/site/plus', async (c) => {
@@ -10282,7 +10330,9 @@ app.post('/api/site/plus', async (c) => {
 		username?: string
 		until?: string | null
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const until = body?.until === null || body?.until === undefined ? null : String(body.until)
 	if (until !== null && Number.isNaN(Date.parse(until))) return c.json({ error: 'bad date' }, 400)
@@ -10306,7 +10356,9 @@ app.post('/api/site/ban', async (c) => {
 		reason?: string
 		until?: string | null
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -10386,7 +10438,9 @@ app.post('/api/site/role', async (c) => {
 		username?: string
 		role?: string
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const role = String(body?.role ?? '').trim()
 	if (role !== 'member' && role !== 'moderator' && role !== 'admin') {
@@ -10403,7 +10457,7 @@ app.post('/api/site/role', async (c) => {
 	return c.json({ ok: true, accountId: account.accountId, role, ...flags })
 })
 
-// La CERTIFICATION REC BLUE : un badge accordé par l'administration du site, qui est le
+// La CERTIFICATION Rec Blue : un badge accordé par l'administration du site, qui est le
 // rôle `influencer` du jeu. Rangé sur le compte de JEU (`isInfluencer`), il part dans le
 // claim `role` du jeton au login suivant : le badge s'affiche donc aussi dans le jeu.
 app.post('/api/site/certify', async (c) => {
@@ -10415,7 +10469,9 @@ app.post('/api/site/certify', async (c) => {
 		username?: string
 		certified?: boolean
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const certified = body?.certified !== false
 
@@ -10439,7 +10495,9 @@ app.post('/api/site/developer', async (c) => {
 		username?: string
 		developer?: boolean
 	} | null
-	const username = String(body?.username ?? '').trim().toLowerCase()
+	const username = String(body?.username ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 	const developer = body?.developer !== false
 
@@ -10458,7 +10516,9 @@ app.get('/api/site/certified', async (c) => {
 	const given = (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '')
 	if (expected === '' || given !== expected) return c.json({ error: 'unauthorized' }, 401)
 
-	const username = String(c.req.query('username') ?? '').trim().toLowerCase()
+	const username = String(c.req.query('username') ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -10480,7 +10540,9 @@ app.get('/api/site/balance', async (c) => {
 	const given = (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '')
 	if (expected === '' || given !== expected) return c.json({ error: 'unauthorized' }, 401)
 
-	const username = String(c.req.query('username') ?? '').trim().toLowerCase()
+	const username = String(c.req.query('username') ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -10501,7 +10563,7 @@ app.get('/api/site/balance', async (c) => {
 // Le site (worker `www`) agit POUR un joueur déjà identifié par son pseudo de jeu :
 // aucun jeton de joueur ne circule, et c'est le jeton de pont qui autorise, comme
 // `/api/site/balance` et `/api/site/grant`. Le prix n'est JAMAIS celui du navigateur : il
-// est relu dans le catalogue, avec la seule remise du serveur — les 10 % de REC BLUE Plus —
+// est relu dans le catalogue, avec la seule remise du serveur — les 10 % de Rec Blue Plus —
 // et l'achat passe par le même `spendCurrency` / `grantGiftDrop` que le jeu, pour que le
 // solde, l'inventaire et la boîte de cadeau restent identiques d'un chemin à l'autre.
 // ---------------------------------------------------------------------------
@@ -10553,7 +10615,9 @@ app.get('/api/site/inventory', async (c) => {
 	const given = (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '')
 	if (expected === '' || given !== expected) return c.json({ error: 'unauthorized' }, 401)
 
-	const username = String(c.req.query('username') ?? '').trim().toLowerCase()
+	const username = String(c.req.query('username') ?? '')
+		.trim()
+		.toLowerCase()
 	if (username === '') return c.json({ error: 'bad request' }, 400)
 
 	const account = await resolveGameAccount(c.env.DB, username)
@@ -10586,7 +10650,9 @@ app.post('/api/site/buy', async (c) => {
 	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
 		return c.json({ error: 'bad request' }, 400)
 	}
-	const username = String(body.username ?? '').trim().toLowerCase()
+	const username = String(body.username ?? '')
+		.trim()
+		.toLowerCase()
 	const storefrontType = Number(body.storefront)
 	const purchasableItemId = Number(body.item)
 	if (
@@ -10613,7 +10679,7 @@ app.post('/api/site/buy', async (c) => {
 		return c.json({ error: 'Rec Room Plus required' }, 403)
 	}
 
-	// Seule remise du serveur : REC BLUE Plus, 10 % sous le prix catalogue.
+	// Seule remise du serveur : Rec Blue Plus, 10 % sous le prix catalogue.
 	const charge = subscriber ? subscriberFloor(listed) : listed
 	const startingTokens = intVar(c.env.STARTING_TOKENS, DEFAULT_STARTING_TOKENS)
 	const paid = await spendCurrency(
@@ -10634,7 +10700,7 @@ app.post('/api/site/buy', async (c) => {
 			fromPlayerId: COACH_ACCOUNT_ID,
 			giftContext: null,
 		})
-		// L'item REC BLUE Plus n'est pas un objet : il pose l'abonnement, et les bundles
+		// L'item Rec Blue Plus n'est pas un objet : il pose l'abonnement, et les bundles
 		// vendent leur contenu — exactement comme dans `buyItem`.
 		if (purchasableItemId === REC_BLUE_PLUS_ITEM_ID) {
 			await grantRecBluePlus(c, account.accountId)
@@ -10675,21 +10741,9 @@ app.post('/api/site/buy', async (c) => {
 	// dons du serveur poussent déjà : la boîte (que le client consomme ensuite par
 	// `POST /api/avatar/v2/gifts/consume`) puis le solde RÉSULTANT du débit.
 	if (granted !== null) {
-		await pushGiftReceived(
-			c,
-			account.accountId,
-			granted,
-			DEFAULT_GIFT_MESSAGE,
-			COACH_ACCOUNT_ID
-		)
+		await pushGiftReceived(c, account.accountId, granted, DEFAULT_GIFT_MESSAGE, COACH_ACCOUNT_ID)
 	}
-	await pushBalancePurchase(
-		c,
-		account.accountId,
-		CurrencyType.RecCenterTokens,
-		-charge,
-		balance
-	)
+	await pushBalancePurchase(c, account.accountId, CurrencyType.RecCenterTokens, -charge, balance)
 
 	return c.json({
 		ok: true,
@@ -10707,7 +10761,9 @@ app.post('/api/site/buy', async (c) => {
 // ---------------------------------------------------------------------------
 
 /** Les vitrines où l'administration peut piocher, dans l'ordre du menu du site. */
-const GIFT_STOREFRONTS = [3, 2, 1, 100, 101, 102, 103, 300, 400, 401, 402, 403, 404, 405, 406, 500, 600]
+const GIFT_STOREFRONTS = [
+	3, 2, 1, 100, 101, 102, 103, 300, 400, 401, 402, 403, 404, 405, 406, 500, 600,
+]
 
 /**
  * `GET /api/site/catalog?storefront=3` : tout ce que la vitrine contient, prix ou non —
@@ -10754,7 +10810,9 @@ app.post('/api/site/gift-item', async (c) => {
 	if (body === null || typeof body !== 'object' || Array.isArray(body)) {
 		return c.json({ error: 'bad request' }, 400)
 	}
-	const username = String(body.username ?? '').trim().toLowerCase()
+	const username = String(body.username ?? '')
+		.trim()
+		.toLowerCase()
 	const storefrontType = Number(body.storefront)
 	const purchasableItemId = Number(body.item)
 	if (
@@ -10772,7 +10830,10 @@ app.post('/api/site/gift-item', async (c) => {
 	if (item === null) return c.json({ error: 'no such item' }, 404)
 
 	// Le message de la boîte : celui de l'administration, sinon le défaut d'un achat.
-	const message = String(body.message ?? '').trim().slice(0, 200) || DEFAULT_GIFT_MESSAGE
+	const message =
+		String(body.message ?? '')
+			.trim()
+			.slice(0, 200) || DEFAULT_GIFT_MESSAGE
 	// La quantité : seul un consommable s'empile, et ses exemplaires tiennent dans UNE boîte —
 	// c'est la ligne groupée de la boutique (`copies`). Un objet qu'on ne possède qu'une fois
 	// ne peut pas être donné deux fois, donc la quantité y retombe à 1.
@@ -10781,8 +10842,7 @@ app.post('/api/site/gift-item', async (c) => {
 		return c.json({ error: 'bad request' }, 400)
 	}
 	const stacks =
-		typeof item.GiftDrop.ConsumableItemDesc === 'string' &&
-		item.GiftDrop.ConsumableItemDesc !== ''
+		typeof item.GiftDrop.ConsumableItemDesc === 'string' && item.GiftDrop.ConsumableItemDesc !== ''
 	const copies = stacks ? wanted : 1
 	const granted = await grantGiftDrop(c, account.accountId, item.GiftDrop, message, {
 		fromPlayerId: COACH_ACCOUNT_ID,

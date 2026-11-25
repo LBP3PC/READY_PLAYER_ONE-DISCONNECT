@@ -367,16 +367,42 @@ const PERMISSION_ROLES = [
 ]
 
 /**
- * Send independent role settings. The native client inherits lower-role values when
- * Override is false, so every served cell must be active, including role defaults.
- * Override=false in a PUT still clears that exact stored pair; it is not a wire flag
- * for defaults in this resolved table. No other role supplies a fallback value.
+ * Room permissions + Photon token the client needs to spawn into a room. `RoomInstanceId`
+ * is the caller's current instance from presence (null when they aren't in one).
+ * `PhotonAccessToken` stays empty — the reference server signs it via `ClientSecurity`,
+ * whose secret/algorithm we don't have; our Photon setup accepts an empty token.
+ *
+ * The table depends on who is asking, because two different screens read it:
+ *
+ * A MANAGER — the room creator or a Creator/CoOwner role holder, as determined by
+ * `canManageRoom` — gets the WHOLE table, one row per (permission, role) for
+ * every tier in {@link PERMISSION_ROLES}. The permissions screen (fed by
+ * `PUT …/subrooms/{subRoomId}/permissions`) draws a cell per pair and reads each cell from
+ * the row at exactly that role, so a stored entry is served at its own role with
+ * `Override: true`, and every other cell carries the value that reaches that role with
+ * `Override: false` — the entry stored at the highest lower role, else the default. A
+ * cell with no row snaps back to the default the moment it is toggled (a Host grant served
+ * only at Role 0 and the creator's own role, as this once did, did exactly that), and a
+ * default served with `Override: true` can never be un-overridden, so the flags matter as
+ * much as the values.
+ *
+ * Everyone else gets THEIR rows only: each permission's value for the role they hold — the
+ * override stored at their own role, else the one stored at the highest lower role (a grant
+ * to "everyone" reaches a host too), else the default — served at Role 0 AND, for a role
+ * holder, again at their role, every row `Override: true`. The client has been seen applying
+ * Role 0 rows to a visitor, and which rows it reads for a host or moderator is not known, so
+ * both readings land on the same values. Pairs stored under a role they don't hold are not
+ * theirs and are left out, so a visitor never sees — or gets — a co-owner's grants.
+ *
+ * Defaults: managers may build, nobody else may ({@link buildsByDefault}). The global maker
+ * pen stays with the hardcoded dev accounts, whatever the room says.
  */
 function photonAccessToken(
 	accountId: number,
 	roomInstanceId: number | null,
-	role: number = Role.None,
-	overrides: RoomPermission[] = []
+	role: number,
+	overrides: RoomPermission[],
+	isManager: boolean
 ) {
 	const isBuild = (name: string): boolean =>
 		BUILD_PERMISSIONS.includes(name as (typeof BUILD_PERMISSIONS)[number])
@@ -385,51 +411,24 @@ function photonAccessToken(
 	)
 	const storedAt = (permission: string, at: number): RoomPermission | undefined =>
 		overrides.find((o) => o.Permission === permission && o.Role === at)
-	// Defaults for non-build boolean permissions on the 20260323.14 client. Build
-	// defaults retain this server's existing policy. Only names present in the table
-	// are emitted, so untouched native permissions continue using their native defaults.
-	const contributorDefaults = new Set([
-		'CAN_EDIT_CIRCUITS',
-		'CAN_TALK',
-		'CAN_SELF_REVIVE',
-		'CAN_END_GAMES_EARLY',
-		'CAN_MODIFY_ROOM_WIDE_ASSETS',
-	])
-	const managerDefaults = new Set([
-		'CAN_EDIT_ROOM_ROLES',
-		'CAN_SAVE_ROOM',
-		'CAN_PUBLISH_ROOM',
-		'CAN_RESTORE_ROOM',
-		'CAN_EDIT_MAIN_ROOM_SETTINGS',
-		'CAN_EDIT_ROOM_ECON_SETTINGS',
-		'CAN_CREATE_SUBROOMS',
-		'CAN_NAME_SUBROOMS',
-		'CAN_EDIT_SUBROOM_SETTINGS',
-		'CAN_RESET_CLOUD_VARIABLES',
-		'CAN_DELETE_CLOUD_VARIABLES',
-		'CAN_EDIT_ROOM_PROGRESSION',
-	])
-	const creatorDefaults = new Set([
-		'CAN_CLONE_ROOM',
-		'CAN_CLONE_SUBROOMS',
-		'CAN_MOVE_SUBROOMS',
-		'CAN_DELETE_SUBROOMS',
-	])
-	const typeOf = (permission: string): number =>
-		overrides.find((o) => o.Permission === permission)?.Type ?? 0
-	const defaultValue = (permission: string, at: number): string => {
-		if (typeOf(permission) === 1) return '0'
-		if (typeOf(permission) === 2) return '[]'
-		const allowed = isBuild(permission)
+	// The override that reaches a role from below it: the highest role under `at` with one.
+	const reachingFromBelow = (permission: string, at: number): RoomPermission | undefined =>
+		overrides
+			.filter((o) => o.Permission === permission && o.Role < at)
+			.reduce<RoomPermission | undefined>(
+				(best, o) => (best && best.Role > o.Role ? best : o),
+				undefined
+			)
+	// The value a role holds for a permission with nothing stored at that role; undefined
+	// for a creator-added pair nothing below the role names either.
+	const inherited = (permission: string, at: number): string | undefined => {
+		const below = reachingFromBelow(permission, at)
+		if (below) return below.Value
+		return isBuild(permission)
 			? buildsByDefault(permission, at)
-			: contributorDefaults.has(permission)
-				? at >= Role.Contributor
-				: managerDefaults.has(permission)
-					? at >= Role.CoOwner
-					: creatorDefaults.has(permission)
-						? at === Role.Creator
-						: false
-		return allowed ? 'True' : 'False'
+				? 'True'
+				: 'False'
+			: undefined
 	}
 	const row = (
 		Permission: string,
@@ -440,18 +439,21 @@ function photonAccessToken(
 	): RoomPermission => ({ Override, Permission, Role, Type, Value })
 
 	const permissions: RoomPermission[] = []
-	if (role >= Role.CoOwner) {
-		// A manager: the whole table, grouped by role.
-		// Preserve stored tiers even if a newer client adds roles beyond this enum.
+	if (isManager) {
+		// Preserve all stored tiers, including ones introduced by newer clients.
 		const tiers = [...new Set([...PERMISSION_ROLES, ...overrides.map((o) => o.Role)])].sort(
 			(a, b) => a - b
 		)
 		for (const at of tiers) {
 			for (const name of names) {
 				const own = storedAt(name, at)
-				permissions.push(
-					row(name, at, own?.Value ?? defaultValue(name, at), true, own?.Type ?? typeOf(name))
-				)
+				if (own) permissions.push(row(name, at, own.Value, true, own.Type))
+				else {
+					const value = inherited(name, at)
+					if (value !== undefined) {
+						permissions.push(row(name, at, value, false, reachingFromBelow(name, at)?.Type ?? 0))
+					}
+				}
 			}
 		}
 		if (MAKER_PEN_ACCOUNT_IDS.has(accountId)) {
@@ -460,14 +462,17 @@ function photonAccessToken(
 		}
 	} else {
 		// Anyone else: their own values, at Role 0 and at their role.
-		const values = new Map<string, string>()
+		const values = new Map<string, { value: string; type: number }>()
 		for (const name of names) {
-			const value = storedAt(name, role)?.Value ?? defaultValue(name, role)
-			if (value !== undefined) values.set(name, value)
+			const source = storedAt(name, role) ?? reachingFromBelow(name, role)
+			const value = source?.Value ?? inherited(name, role)
+			if (value !== undefined) values.set(name, { value, type: source?.Type ?? 0 })
 		}
-		if (MAKER_PEN_ACCOUNT_IDS.has(accountId)) values.set('CAN_USE_MAKER_PEN', 'True')
+		if (MAKER_PEN_ACCOUNT_IDS.has(accountId)) {
+			values.set('CAN_USE_MAKER_PEN', { value: 'True', type: 0 })
+		}
 		for (const at of role === Role.None ? [Role.None] : [Role.None, role]) {
-			for (const [name, value] of values) permissions.push(row(name, at, value, true, typeOf(name)))
+			for (const [name, { value, type }] of values) permissions.push(row(name, at, value, true, type))
 		}
 	}
 	return {
@@ -495,7 +500,9 @@ async function handlePhotonAccessToken(c: Context<App>) {
 		typeof instance?.subRoomId === 'number'
 			? await getSubRoomPermissions(c.env.DB, instance.subRoomId)
 			: []
-	return c.json(photonAccessToken(accountId, instance?.roomInstanceId ?? null, role, overrides))
+	return c.json(
+		photonAccessToken(accountId, instance?.roomInstanceId ?? null, role, overrides, room ? canManageRoom(room, accountId) : false)
+	)
 }
 
 /**
@@ -727,7 +734,7 @@ function permissionValue(value: unknown): string {
  *
  * `Override` is the client's checkbox, not data — see {@link setSubRoomPermissions}: true
  * stores `Value` for that (`Permission`, `Role`), false clears any stored entry so the
- * pair falls back to the default. It is carried through as sent.
+ * pair inherits the nearest lower override, or falls back to the default. It is carried through as sent.
  *
  * Entries without a permission name or a usable role are dropped rather than rejected —
  * the client ignores the response either way, so half a table applied beats none.
@@ -3206,6 +3213,7 @@ const app = new Hono<App>()
 				'and accepted by the invited player, which is what the other half of this endpoint',
 				'is for. `Role` 255 (Creator) is refused too — it is strictly more than the tier',
 				'that needs an invite, so it cannot be the one grant that skips the ceremony.',
+				'The owner cannot be demoted this way, and only the owner may demote a co-owner.',
 				'Any pending invite on the entry is left standing.',
 				'',
 				'**The same caller, REVOKING a role** — `role=0`, or a body naming no role at all.',
@@ -3268,8 +3276,8 @@ const app = new Hono<App>()
 			// absent case must not swallow a typo'd tier and silently strip someone.
 			const rawRole = typeof body.role === 'string' ? body.role.trim() : ''
 			const namesRole = rawRole !== ''
-			const role = namesRole ? Number.parseInt(rawRole, 10) : Role.None
-			if (namesRole && Number.isNaN(role)) {
+			const role = namesRole ? Number(rawRole) : Role.None
+			if (namesRole && (!/^\d+$/.test(rawRole) || !Number.isSafeInteger(role))) {
 				return roomEnvelope(c, null, 'You must provide a valid role!')
 			}
 
@@ -3307,7 +3315,15 @@ const app = new Hono<App>()
 			// a co-owner. `setRoomRole` refuses it itself — the rule belongs to the room's
 			// `Roles`, not to this route — so there is no check here to forget to copy.
 			const updated = await setRoomRole(c.env.DB, roomId, targetAccountId, role, accountId, room)
-			if (!updated) return roomEnvelope(c, null, 'Co-ownership must be invited, not granted!')
+			if (!updated) {
+				return roomEnvelope(
+					c,
+					null,
+					role >= Role.CoOwner
+						? 'Co-ownership must be invited, not granted!'
+						: 'You cannot change that role!'
+				)
+			}
 
 			await pushRoomUpdateToRoom(c, roomId, updated, [targetAccountId])
 			return roomEnvelope(c, updated)
@@ -3395,8 +3411,9 @@ const app = new Hono<App>()
 				'accept, at which point the role proper is granted. Someone who already holds a role',
 				'keeps it while a higher one is pending.',
 				'',
-				'Gated to the room creator or a holder of the Creator or CoOwner role, matching',
-				'the role management endpoint. A valid token from anyone else is a 403.',
+				'The room creator or a co-owner may invite lower roles. Only an owner may invite',
+				'a co-owner or higher role. An owner cannot be invited, and only an owner may',
+				'invite an existing co-owner. Other callers and forbidden offers receive 403.',
 				'',
 				'The INVITED player gets a durable `MessageReceived` frame carrying a Message of type',
 				'62 (`RoomCoOwnerInvited`), naming the inviter, the room, and the offered role as its',
@@ -3431,14 +3448,19 @@ const app = new Hono<App>()
 			const roomId = Number.parseInt(c.req.param('roomId'), 10)
 			const targetAccountId = Number.parseInt(c.req.param('accountId'), 10)
 			const room = await getRoomById(c.env.DB, roomId)
-			// Unknown rooms and callers without management rights both answer 403.
+			// Unknown rooms and callers without management rights answer the same 403.
 			if (!room || !canManageRoom(room, accountId)) return c.body(null, 403)
 
 			const body = (await c.req.parseBody().catch(() => ({}))) as Record<string, unknown>
-			const role = typeof body.role === 'string' ? Number.parseInt(body.role, 10) : Number.NaN
-			if (Number.isNaN(role)) return c.body(null, 400)
+			const rawRole = typeof body.role === 'string' ? body.role.trim() : ''
+			const role = Number(rawRole)
+			if (!/^\d+$/.test(rawRole) || !Number.isSafeInteger(role) || role <= Role.None) {
+				return c.body(null, 400)
+			}
+			if (role >= Role.CoOwner && !isRoomOwner(room, accountId)) return c.body(null, 403)
 
-			await inviteRoomRole(c.env.DB, roomId, targetAccountId, role, accountId, room)
+			const updated = await inviteRoomRole(c.env.DB, roomId, targetAccountId, role, accountId, room)
+			if (!updated) return c.body(null, 403)
 			await pushRoleInvite(c, roomId, accountId, targetAccountId, role)
 			return c.json({ success: true })
 		}
@@ -5159,8 +5181,8 @@ const app = new Hono<App>()
 	// Set a subroom's permission overrides — what each role may do in that subroom. The
 	// body is a JSON ARRAY of the entries to change, keyed by (Permission, Role): `Override`
 	// is the client's checkbox, so true stores the entry for that pair and false clears it
-	// back to the default. The stored table then overwrites the matching defaults in
-	// `GET /photon_access_token`. Auth-gated (401) and gated to the room's MANAGERS — its
+	// back to the nearest lower override, or the default. `GET /photon_access_token`
+	// applies that inheritance. Auth-gated (401) and gated to the room's MANAGERS — its
 	// creator or a co-owner (403), the same `canManageRoom` the other room-admin writes
 	// take; a creator-only check here locked out co-owners the client shows the screen to,
 	// and an owner whose room names them in `Roles` rather than `CreatorAccountId`. Answers
@@ -5190,11 +5212,11 @@ const app = new Hono<App>()
 				'',
 				'Feeds `GET /photon_access_token` and live `PhotonAccessToken` updates. A manager',
 				'receives a resolved table for every role; everyone else receives their own values.',
-				'Each role uses its exact stored override or its own default. Visitor, Host,',
-				'Moderator, Contributor, CoOwner and Creator settings do not inherit from each other.',
-				'All resolved rows use `Override: true` so the native client applies independent',
-				'values. Sending `Override: false` in a PUT still clears only that',
-				'stored pair and restores the default for that role. Saved updates reach players in the',
+				'Each role uses its own stored override, otherwise the nearest lower-role override,',
+				'or the default. Managers receive inherited rows with `Override: false`; other',
+				'players receive their resolved values with `Override: true`. Sending',
+				'`Override: false` in a PUT clears that stored pair and restores inheritance.',
+				'Saved updates reach players in the',
 				'affected subroom through refreshed `PhotonAccessToken` notifications.',
 				'',
 				'Gated to the room’s managers — its creator or a co-owner (`canManageRoom`), as the',
@@ -5252,8 +5274,9 @@ const app = new Hono<App>()
 							photonAccessToken(
 								playerId,
 								instance.roomInstanceId ?? null,
-								roleIn(room, playerId),
-								overrides
+								roleIn(updated, playerId),
+								overrides,
+								canManageRoom(updated, playerId)
 							)
 						)
 					} catch (err) {
@@ -5935,10 +5958,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare rooms',
+					title: 'Rec Blue rooms',
 					version: '1.0.0',
 					description: [
-						'The room server for recflare, a private-server reimplementation of the Rec Room',
+						'The room server for Rec Blue, a private-server reimplementation of the Rec Room',
 						'backend: room storage, the browse/search feeds, per-player cheers and favorites,',
 						'the owner’s room settings, and subrooms.',
 						'',
@@ -5961,7 +5984,7 @@ app.get(
 						name: 'Custom',
 						description: [
 							'Endpoints the game client never calls. Everything else here reimplements a',
-							'call the Rec Room client makes; these are recflare’s own additions, used by the',
+							'call the Rec Room client makes; these are server additions, used by the',
 							'website (`www`) for things the real service did from an admin tool.',
 						].join(' '),
 					},

@@ -22,6 +22,16 @@ node_modules
 .env.production.local
 .secret
 *.env
+# Catch-all for `.env.<something>`: `.env` and `.env.local` were covered, `.env.avant-domaine`
+# was not — a real file that sat untracked and would have gone in with a `git add -A`.
+.env.*
+!.env.example
+
+# Local scratch: deploy/test logs, ad-hoc SQL and D1 dumps, and the `nul` that
+# `> nul` leaves behind on Windows.
+/*.log
+.tmp-*
+/nul
 
 # Testing
 coverage

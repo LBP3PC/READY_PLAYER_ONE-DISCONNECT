@@ -11,14 +11,15 @@
  * to the table and a column added to the loader cannot drift apart — a test pins that they
  * agree, and the loader renders values POSITIONALLY, so a mismatch is a silent mis-load.
  *
- * WHERE THE ROWS COME FROM. The 2025 general store as this worker serves it, and nothing else:
- * `static/storefronts/sf3-2025.json`, the live game's storefront 3 dumped
+ * WHERE THE ROWS COME FROM. The two general stores this worker serves, page for page:
+ * `static/storefronts/sf3-2025.json` — the live game's storefront 3 dumped
  * (`static/db/Watch_EnumValue_3.json`) and written out by `runx storefront build` with its
  * captured sale stripped and the skins the store never listed (`static/db/skins.json`)
- * appended as listings of their own. Loading the served file is what makes a row here and a
- * listing there one record: same asset id, same number, always. An earlier `avatar-items.json`
- * capture used to be the source and a storefront was generated FROM the table with invented
- * ids; the dump made both unnecessary.
+ * appended as listings of their own — plus the avatar items only the frozen 2023 store
+ * (`static/storefronts/sf3.json`) sells, which is {@link legacyOnlyAvatarItemListings}. Loading
+ * the served files is what makes a row here and a listing there one record: same asset id,
+ * same number, always. An earlier `avatar-items.json` capture used to be the source and a
+ * storefront was generated FROM the table with invented ids; the dump made both unnecessary.
  */
 
 /** What a catalog row IS — the discriminator, and what says which id `item_key` holds. */
@@ -171,6 +172,61 @@ export function collapseRepeatedListings(listings: StoreListing[]): {
 		}
 	}
 	return { listings: kept, repeats }
+}
+
+/**
+ * The first `PurchasableItemId` given to a 2023 avatar item whose own number the 2025 store
+ * already uses for a different item — see {@link legacyOnlyAvatarItemListings}. A `catalog_id`
+ * names ONE row, so a clash is renumbered here rather than dropped. 2,000,000 is clear of the
+ * store's own numbers (below 40 000) and of the unlisted skins' (from a million).
+ */
+export const LEGACY_AVATAR_ITEM_ID_BASE = 2_000_000
+
+/**
+ * The avatar items the 2023 store (`sf3.json`) sells and the 2025 one does not, AS listings —
+ * the tail `runx catalog load` appends to the 2025 store's own.
+ *
+ * The catalog is what the store rows draw from (`headwearitems`, `topsitems`, `handsitems`,
+ * `hairitems` in `lists`, by name) and what this worker resolves a gift's item name against,
+ * and it was built from the 2025 store ALONE: the 710 outfits only the 2023 store sells were
+ * therefore invisible to both, even though a 2023 client sees them on its shop page. Adding
+ * them here makes one catalog out of the two served stores — ids, prices, gift drops and all,
+ * since a row stores its listing verbatim.
+ *
+ * Keyed by `AvatarItemDesc`, which IS the catalog's `item_key`: an item the 2025 store lists
+ * stays the 2025 store's (its id and price are what a modern client browses), and only what
+ * 2025 has no listing for comes from 2023. Two 2023 ids — 12130 and 12143 — name OTHER items
+ * in 2025, so they are renumbered from {@link LEGACY_AVATAR_ITEM_ID_BASE} upward in file order,
+ * and the listing's own `PurchasableItemId` follows, so `purchasableitems` and a purchase agree.
+ */
+export function legacyOnlyAvatarItemListings(
+	modern: StoreListing[],
+	legacy: StoreListing[]
+): StoreListing[] {
+	const sold = new Set<string>()
+	for (const listing of modern) {
+		if (listing.GiftDrop.AvatarItemDesc !== '') sold.add(listing.GiftDrop.AvatarItemDesc)
+	}
+	const takenIds = new Set(modern.map((listing) => listing.PurchasableItemId))
+	const added: StoreListing[] = []
+	let nextId = LEGACY_AVATAR_ITEM_ID_BASE
+	for (const listing of legacy) {
+		const desc = listing.GiftDrop.AvatarItemDesc
+		// Only outfits: the 2023 page also lists consumables and query boxes, and those the
+		// 2025 store either still sells or the catalog never held.
+		if (desc === '' || sold.has(desc)) continue
+		sold.add(desc)
+		if (!takenIds.has(listing.PurchasableItemId)) {
+			takenIds.add(listing.PurchasableItemId)
+			added.push(listing)
+			continue
+		}
+		while (takenIds.has(nextId)) nextId++
+		takenIds.add(nextId)
+		added.push({ ...listing, PurchasableItemId: nextId })
+		nextId++
+	}
+	return added
 }
 
 /**

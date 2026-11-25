@@ -608,6 +608,11 @@ export interface SubscriptionMembership {
  * subscription-club counterpart of {@link getClubsByMember}), oldest club first, each
  * with its current subscriber count. A creator is a Creator-tier member of their own
  * subscription club, so it is listed for them too.
+ *
+ * The count is the larger of the club's own membership (its creator not counted) and
+ * the creator's seeded `reputation.subscriber_count` — the same rule the subscription
+ * reads use, because the 2023 client's profile fills its `Subscribers` tile from this
+ * list: serving only the membership count made a seeded reputation read 0 there.
  */
 export async function getSubscriptionMemberships(
 	db: D1Database,
@@ -627,10 +632,30 @@ export async function getSubscriptionMemberships(
 		)
 		.bind(accountId, MEMBER_THRESHOLD, SUBSCRIPTION_CLUB_TYPE)
 		.all<{ club_id: number; creator_account_id: number; subscriber_count: number }>()
+	// A seeded reputation can be larger than the club's real membership, and the profile's
+	// `Subscribers` tile reads this list: take the reputation figure when it is larger, as
+	// the subscription reads do. The table may not exist where clubs is deployed alone, so
+	// a missing `reputation` counts as 0 instead of failing the list.
+	const creators = [...new Set(results.map((r) => r.creator_account_id))]
+	const seeded = new Map<number, number>()
+	if (creators.length > 0) {
+		const placeholders = creators.map((_, i) => `?${i + 1}`).join(', ')
+		try {
+			const rows = await db
+				.prepare(
+					`SELECT account_id, subscriber_count FROM reputation WHERE account_id IN (${placeholders})`
+				)
+				.bind(...creators)
+				.all<{ account_id: number; subscriber_count: number }>()
+			for (const row of rows.results) seeded.set(row.account_id, row.subscriber_count ?? 0)
+		} catch {
+			// No reputation table here: the club's own membership is the whole answer.
+		}
+	}
 	return results.map((r) => ({
 		AccountId: r.creator_account_id,
 		ClubId: r.club_id,
-		SubscriberCount: r.subscriber_count,
+		SubscriberCount: Math.max(r.subscriber_count, seeded.get(r.creator_account_id) ?? 0),
 	}))
 }
 

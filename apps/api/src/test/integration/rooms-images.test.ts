@@ -240,37 +240,6 @@ describe('images', () => {
 		expect(await feed('?take=lots')).toBe(10)
 	})
 
-	// The last 7 days' most-cheered photos lead; older ones (newest first) follow so a
-	// quiet stretch still fills the stage — for the game's slideshow and the website's hero
-	// alike.
-	test('GET /api/images/v1/slideshow ranks 7 days by cheers, then tops up', async () => {
-		// Other tests' photos share this table; start from an empty one so the order is ours.
-		await env.DB.prepare('DELETE FROM image').run()
-		const day = 24 * 60 * 60 * 1000
-		const seed = async (imageName: string, ageDays: number, cheers: number) => {
-			const img = await createImage(env.DB, { imageName, playerId: 42, roomId: 2 })
-			await env.DB.prepare(
-				"UPDATE image SET data = json_set(data, '$.CreatedAt', ?2, '$.CheerCount', ?3) WHERE id = ?1"
-			)
-				.bind(img.Id, new Date(Date.now() - ageDays * day).toISOString(), cheers)
-				.run()
-			return img.Id
-		}
-		const oldest = await seed('cheeroldest.jpg', 40, 5)
-		const old = await seed('cheerold.jpg', 10, 99) // outside the window, however cheered
-		const mid = await seed('cheermid.jpg', 6, 3) // older than the top photo, inside 7 days
-		const low = await seed('cheerlow.jpg', 2, 1)
-		const top = await seed('cheertop.jpg', 5, 8)
-		const none = await seed('cheernone.jpg', 1, 0)
-
-		const res = await exports.default.fetch(`${ORIGIN}/api/images/v1/slideshow`)
-		expect(res.status).toBe(200)
-		const ids = ((await res.json()) as { Images: Array<{ SavedImageId: number }> }).Images.map(
-			(i) => i.SavedImageId
-		)
-		expect(ids).toEqual([top, mid, low, none, old, oldest])
-	})
-
 	test('GET /api/images/v5/bulk resolves image records by id, in request order', async () => {
 		const one = await createImage(env.DB, { imageName: 'bulkone.jpg', playerId: 7101 })
 		const two = await createImage(env.DB, { imageName: 'bulktwo.jpg', playerId: 7102 })
@@ -1140,4 +1109,33 @@ describe('images', () => {
 		expect(junk.status).toBe(200)
 		expect(((await junk.json()) as ImagesPlayer[]).map((i) => i.SavedImageId)).toEqual([202, 201])
 	})
+
+	test('GET /api/images/v1/slideshow ranks 3 days by cheers, then tops up', async () => {
+		// Other tests' photos share this table; start from an empty one so the order is ours.
+		await env.DB.prepare('DELETE FROM image').run()
+		const day = 24 * 60 * 60 * 1000
+		const seed = async (imageName: string, ageDays: number, cheers: number) => {
+			const img = await createImage(env.DB, { imageName, playerId: 42, roomId: 2 })
+			await env.DB.prepare(
+				"UPDATE image SET data = json_set(data, '$.CreatedAt', ?2, '$.CheerCount', ?3) WHERE id = ?1"
+			)
+				.bind(img.Id, new Date(Date.now() - ageDays * day).toISOString(), cheers)
+				.run()
+			return img.Id
+		}
+		const oldest = await seed('cheeroldest.jpg', 40, 5)
+		const old = await seed('cheerold.jpg', 5, 99) // outside the window, however cheered
+		const mid = await seed('cheermid.jpg', 2.5, 3) // older than the top photo, inside 3 days
+		const low = await seed('cheerlow.jpg', 1, 1)
+		const top = await seed('cheertop.jpg', 2, 8)
+		const none = await seed('cheernone.jpg', 0.5, 0)
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/images/v1/slideshow`)
+		expect(res.status).toBe(200)
+		const ids = ((await res.json()) as { Images: Array<{ SavedImageId: number }> }).Images.map(
+			(i) => i.SavedImageId
+		)
+		expect(ids).toEqual([top, mid, low, none, old, oldest])
+	})
+
 })

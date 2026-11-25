@@ -226,10 +226,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare roomcomments',
+					title: 'REC BLUE roomcomments',
 					version: '1.0.0',
 					description: [
-						'Room comments for recflare, a private-server reimplementation of the Rec Room',
+						'Room comments for REC BLUE, a private-server reimplementation of the Rec Room',
 						'backend — the notes a player pins in a room’s scene, each with a message, a bubble',
 						'style and the point in the subroom it floats at.',
 						'',

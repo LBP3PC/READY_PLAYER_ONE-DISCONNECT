@@ -728,6 +728,53 @@ describe('messages', () => {
 	test('POST /api/messages/v3/delete is auth-gated', async () => {
 		expect((await del({ MessageIds: [1] })).status).toBe(401)
 	})
+
+	test('POST /api/messages/v2/send strips astral characters and the escapes that spell them', async () => {
+		const clover = '\\U0001F340'
+		const res = await send(
+			{
+				ToPlayerId: '2',
+				Type: '30',
+				Data: `hi ${clover.repeat(8)}\u{1F340}\\uD83C\\uDF40 caf\\u00e9`,
+			},
+			await bearer('9703')
+		)
+		expect(res.status).toBe(200)
+		// The accented-letter escape is not one of them and survives.
+		expect((await pushed())[0]?.data).toMatchObject({ Type: 30, Data: 'hi  caf\\u00e9' })
+		expect((await inboxOf('2'))[0]?.Data).toBe('hi  caf\\u00e9')
+	})
+
+	test('GET /api/messages/v2/get scrubs a message stored before the send did', async () => {
+		await env.DB.prepare(
+			`INSERT INTO notification (from_player_id, to_player_id, type, data, sent_time)
+			 VALUES (42, 2, 30, ?1, ?2)`
+		)
+			.bind('\\U0001F340\\U0001F340 ok', new Date().toISOString())
+			.run()
+		expect((await inboxOf('2'))[0]?.Data).toBe(' ok')
+	})
+
+	test('POST /api/messages/v2/send refuses an eleventh message inside ten seconds', async () => {
+		// Senders of their own: the budget is per sender and the tests here share a database.
+		const auth = await bearer('9701')
+		for (let i = 0; i < 10; i++) {
+			expect((await send({ ToPlayerId: '2', Type: '30', Data: 'hi' }, auth)).status).toBe(200)
+		}
+		const res = await send({ ToPlayerId: '2', Type: '30', Data: 'hi' }, auth)
+		expect(res.status).toBe(429)
+		expect(await res.json()).toEqual({
+			success: false,
+			error: 'You are sending messages too quickly!',
+		})
+		expect(await pushed()).toHaveLength(0)
+		// The bulk form shares the budget; another sender is unaffected.
+		expect((await sendMultiple({ ToPlayerIds: [2], Type: 30, Data: '' }, auth)).status).toBe(429)
+		expect(
+			(await send({ ToPlayerId: '2', Type: '30', Data: 'hi' }, await bearer('9702'))).status
+		).toBe(200)
+	})
+
 })
 
 

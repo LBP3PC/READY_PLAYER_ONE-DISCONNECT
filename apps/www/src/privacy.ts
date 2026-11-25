@@ -191,7 +191,7 @@ export function privacyPage(): string {
 	<h2>Who runs this</h2>
 	<p>
 		Rec Blue is maintained by a volunteer community, and its source code is public at
-		<a href="${SOURCE_REPO}" target="_blank" rel="noreferrer">github.com/djdevin/recflare</a>.
+		<a href="${SOURCE_REPO}" target="_blank" rel="noreferrer">github.com/LBP3PC/READY_PLAYER_ONE-DISCONNECT</a>.
 		This policy covers the Rec Blue game servers and this website. It is a fan project, not
 		affiliated with, endorsed by, or connected to Rec Room Inc.
 	</p>

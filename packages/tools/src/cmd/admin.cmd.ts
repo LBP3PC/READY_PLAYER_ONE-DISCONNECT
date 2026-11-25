@@ -390,12 +390,17 @@ const caiLoad = new Command('cai-load')
 
 		// Written to a temp file rather than passed as `--command`: a multi-megabyte argv is not
 		// something to rely on, and `--file` is the path wrangler batches (or, remotely, imports).
-		const file = path.join(os.tmpdir(), `recflare-cai-${Date.now()}.sql`)
+		// The file lives in the repo root, not `os.tmpdir()`: wrangler is a POSIX-paths build
+		// and the file it has to read must be visible to it, and the temp path that a
+		// git-bash carrier and a Windows build each derive for `%TEMP%` is not one path
+		// between them. Forward slashes round-trip through both; the temp name is stripped
+		// afterwards.
+		const file = path.join(getRepoRoot(), `recflare-cai-${Date.now()}.sql`).replaceAll('\\', '/')
 		await fs.writeFile(file, sql)
 		try {
 			await execSqlFile(file, remote, 'api')
 		} finally {
-			await fs.remove(file)
+			await fs.remove(file).catch(() => {})
 		}
 
 		// Prove the load landed rather than trusting the exit: wrangler's meta carries no usable
@@ -558,12 +563,14 @@ const caiGrantLegacy = new Command('cai-grant-legacy')
 					?.n ?? 0
 			)
 		const before = await count()
-		const file = path.join(os.tmpdir(), `recflare-cai-grant-legacy-${Date.now()}.sql`)
+		const file = path
+			.join(getRepoRoot(), `recflare-cai-grant-legacy-${Date.now()}.sql`)
+			.replaceAll('\\', '/')
 		await fs.writeFile(file, statements.join('\n'))
 		try {
 			await execSqlFile(file, remote, 'econ')
 		} finally {
-			await fs.remove(file)
+			await fs.remove(file).catch(() => {})
 		}
 		const granted = (await count()) - before
 		console.log(chalk.green(`✓ ${granted} custom avatar item(s) granted on ${target(remote)}`))

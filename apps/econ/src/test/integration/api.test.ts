@@ -51,22 +51,13 @@ import skinsJson from '../../../static/db/skins.json'
 // The 2025 store DUMP, the source `runx storefront build` and `runx catalog load` both read.
 import storeDump from '../../../static/db/Watch_EnumValue_3.json'
 import questRewards from '../../../static/quest-rewards.json'
+import hairProducts from '../../../static/storefronts/rec-blue-hair-dye.json'
+import recBlueSkins from '../../../static/storefronts/rec-blue-skins.json'
 // Both general-store files, read as FILES: which one the route serves depends on the caller's
 // build, and these assertions are about each file's CONTENTS.
 import sf32025 from '../../../static/storefronts/sf3-2025.json'
 import sf3 from '../../../static/storefronts/sf3.json'
 import sf101 from '../../../static/storefronts/sf101.json'
-import hairProducts from '../../../static/storefronts/rec-blue-hair-dye.json'
-import recBlueSkins from '../../../static/storefronts/rec-blue-skins.json'
-import { clientKnowsSkin } from '../../equipment-skins'
-import { basePriceListings, NEXT_UPDATE_SENTINEL } from '../../storefront-pricing'
-
-// Les skins de `rec-blue-skins.json` que la build sait dessiner. Les autres — treize — n'ont
-// pas de ligne dans la table du jeu (ou un guid tronqué) : le client ne peut que logger
-// `Failed to find skin <guid>` et laisser la case vide, donc elles ne sont pas mises en vente.
-const soldSkins = recBlueSkins.filter((item) =>
-	clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid)
-)
 import { SCHEMA_DDL } from '../../avatar-db'
 import {
 	BALANCE_SCHEMA_DDL,
@@ -88,6 +79,7 @@ import {
 	getAvatarItemsByTag,
 	getCatalogItem,
 	getCatalogItemById,
+	getCatalogItemByName,
 	getCatalogItems,
 	getSkin,
 	getSkinsForPrefab,
@@ -98,6 +90,8 @@ import {
 	collapseRepeatedListings,
 	GOLD_SKIN_PRICE,
 	isGoldSkin,
+	LEGACY_AVATAR_ITEM_ID_BASE,
+	legacyOnlyAvatarItemListings,
 	UNLISTED_SKIN_ID_BASE,
 	UNLISTED_SKIN_RARITY,
 	unlistedSkinListing,
@@ -116,6 +110,7 @@ import {
 } from '../../discord-role-gift'
 import { scheduled } from '../../econ.app'
 import { EQUIPMENT_SCHEMA_DDL, grantEquipment } from '../../equipment-db'
+import { clientKnowsSkin } from '../../equipment-skins'
 import {
 	grantCustomAvatarItem,
 	INVENTORY_CUSTOM_SCHEMA_DDL,
@@ -142,10 +137,18 @@ import {
 import { ROOM_INVENTORY_ITEM_SCHEMA_DDL } from '../../room-inventory-item-db'
 import { createRoomKey, ROOM_KEY_SCHEMA_DDL } from '../../room-key-db'
 import { ROOM_OFFER_SCHEMA_DDL } from '../../room-offer-db'
+import { basePriceListings, NEXT_UPDATE_SENTINEL } from '../../storefront-pricing'
 import { WISHLIST_SCHEMA_DDL } from '../../wishlist-db'
 
 import type { CatalogLoadRow, CatalogRow, CatalogValue, StoreListing } from '../../catalog-db'
 import type { Env } from '../../context'
+
+// Les skins de `rec-blue-skins.json` que la build sait dessiner. Les autres — treize — n'ont
+// pas de ligne dans la table du jeu (ou un guid tronqué) : le client ne peut que logger
+// `Failed to find skin <guid>` et laisser la case vide, donc elles ne sont pas mises en vente.
+const soldSkins = recBlueSkins.filter((item) =>
+	clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid)
+)
 
 /**
  * The store dump's listings with the verbatim repeats collapsed — what `runx storefront build`
@@ -533,12 +536,18 @@ describe('econ endpoints', () => {
 		const first = await fetchItems()
 		const second = await fetchItems()
 		expect(first).toEqual(second)
-		expect(first.every((entry) => Number.isInteger(entry.avatarItemId) && entry.avatarItemId > 0)).toBe(true)
+		expect(
+			first.every((entry) => Number.isInteger(entry.avatarItemId) && entry.avatarItemId > 0)
+		).toBe(true)
 		expect(new Set(first.map((entry) => entry.avatarItemId)).size).toBe(first.length)
 		expect(first.filter((entry) => entry.avatarItemDesc === item.AvatarItemDesc)).toHaveLength(1)
-		expect(first.find((entry) => entry.avatarItemDesc === item.AvatarItemDesc)?.avatarItemId).toBe(6)
+		expect(first.find((entry) => entry.avatarItemDesc === item.AvatarItemDesc)?.avatarItemId).toBe(
+			6
+		)
 		for (const variant of variants) {
-			expect(first.filter((entry) => entry.avatarItemDesc === variant.AvatarItemDesc)).toHaveLength(1)
+			expect(first.filter((entry) => entry.avatarItemDesc === variant.AvatarItemDesc)).toHaveLength(
+				1
+			)
 		}
 		expect(await getInventory(env.DB, player)).toEqual(before)
 	})
@@ -5410,7 +5419,6 @@ describe('econ endpoints', () => {
 		})
 	})
 
-
 	test('POST /api/items/purchaseInfos prices custom avatar items in tokens', async () => {
 		const item = await createCustomAvatarItem(env.DB, {
 			customAvatarItemId: crypto.randomUUID(),
@@ -5556,11 +5564,15 @@ describe('econ endpoints', () => {
 				await exports.default.fetch(`${ORIGIN}/api/storefronts/v3/giftdropstore/2`)
 			).json()) as Served
 		const body = await read()
-		// Vitrine figée : la sentinelle « qui n'arrive jamais » du jeu, pas `null` — le client
-		// rejette la vitrine entière sur une date illisible, ce qui vidait toutes les boutiques.
-		expect(body.NextUpdate).toBe(NEXT_UPDATE_SENTINEL)
+		// La vitrine tourne tous les jours : l'échéance est la prochaine minuit UTC, et plus la
+		// sentinelle « qui n'arrive jamais » — c'est elle qui faisait afficher au jeu des dizaines
+		// de milliers de jours avant le renouvellement (voir daily-storefront.ts).
+		const nextUpdate = body.NextUpdate
+		if (nextUpdate === null) throw new Error('la vitrine doit annoncer une échéance de rotation')
+		expect(nextUpdate).not.toBe(NEXT_UPDATE_SENTINEL)
+		expect(nextUpdate.endsWith('T00:00:00Z')).toBe(true)
 		// Et surtout : le format exact que le client sait lire (pas de millisecondes).
-		expect(body.NextUpdate).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+		expect(nextUpdate).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
 		// Hors évènement, rien ne porte de date de disponibilité.
 		expect(body.StoreItems.every((item) => item.AvailableUntil === null)).toBe(true)
 		// Tous les articles restent au catalogue : les cases du tableau sont câblées sur leurs
@@ -5594,9 +5606,7 @@ describe('econ endpoints', () => {
 		// Prix de base : la solde de 80 % capturée dans le catalogue 2025 est retirée — 5000 la
 		// bouteille dans les deux catalogues, et 4500 pour un membre Rec Room Plus.
 		for (const item of dyes) {
-			expect(item.Prices.every((p) => p.Price === 5000 && p.StorefrontSaleData === null)).toBe(
-				true
-			)
+			expect(item.Prices.every((p) => p.Price === 5000 && p.StorefrontSaleData === null)).toBe(true)
 		}
 		const rebel = dyes.find((item) => item.PurchasableItemId === 1195)
 		expect(rebel?.GiftDrop.FriendlyName).toBe('Permanent Hair Dye (Rebel Rose)')
@@ -5642,9 +5652,7 @@ describe('econ endpoints', () => {
 		)
 		expect(potions).toHaveLength(3)
 		for (const item of potions) {
-			expect(item.Prices.every((p) => p.Price === 5000 && p.StorefrontSaleData === null)).toBe(
-				true
-			)
+			expect(item.Prices.every((p) => p.Price === 5000 && p.StorefrontSaleData === null)).toBe(true)
 			expect(item.SubscriberPrices?.every((p) => p.Price === 4500)).toBe(true)
 			expect(item.GiftDrop.ConsumableItemDesc).not.toBe('')
 			expect(item.GiftDrop.AvatarItemDesc).toBe('')
@@ -5709,9 +5717,9 @@ describe('econ endpoints', () => {
 		expect(served).toHaveLength(soldSkins.length)
 		// Aucune case vide : une skin que le client ne sait pas résoudre ne s'affiche pas et
 		// ne fait que logger `Failed to find skin <guid>` (voir `clientKnowsSkin`).
-		expect(
-			served.every((item) => clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid))
-		).toBe(true)
+		expect(served.every((item) => clientKnowsSkin(item.GiftDrop.EquipmentModificationGuid))).toBe(
+			true
+		)
 		// Un skin par GUID : le catalogue n'a pas à montrer deux fois la même modification.
 		expect(new Set(served.map((item) => item.GiftDrop.EquipmentModificationGuid)).size).toBe(
 			soldSkins.length
@@ -5720,7 +5728,9 @@ describe('econ endpoints', () => {
 		for (const skin of served) {
 			expect(skin.Prices.every((p) => p.StorefrontSaleData === null)).toBe(true)
 		}
-		const plaid = served.find((item) => item.GiftDrop.FriendlyName === 'Plaid Paintball Pistol Skin')
+		const plaid = served.find(
+			(item) => item.GiftDrop.FriendlyName === 'Plaid Paintball Pistol Skin'
+		)
 		expect(plaid?.Prices[0]?.Price).toBe(3500)
 		// Les treize skins « (Gold) » gardent leur prix de prestige.
 		const gold = served.filter((item) => item.GiftDrop.FriendlyName.includes('(Gold)'))
@@ -5758,8 +5768,7 @@ describe('econ endpoints', () => {
 
 		const sold = new Set(
 			body.StoreItems.map(
-				(item) =>
-					`${item.GiftDrop.EquipmentPrefabName}|${item.GiftDrop.EquipmentModificationGuid}`
+				(item) => `${item.GiftDrop.EquipmentPrefabName}|${item.GiftDrop.EquipmentModificationGuid}`
 			)
 		)
 		const missing = skinsJson
@@ -5771,9 +5780,7 @@ describe('econ endpoints', () => {
 		expect(missing).toEqual([])
 
 		// La seule skin que le dump ne listait nulle part, vendue comme les autres.
-		const purple = body.StoreItems.find(
-			(item) => item.GiftDrop.FriendlyName === 'Shield (Purple)'
-		)
+		const purple = body.StoreItems.find((item) => item.GiftDrop.FriendlyName === 'Shield (Purple)')
 		expect(purple?.Prices[0]?.Price).toBe(3000)
 		expect(purple?.SubscriberPrices?.[0]?.Price).toBe(2700)
 	})
@@ -6149,7 +6156,7 @@ describe('econ endpoints', () => {
 			})
 			expect(res.status).toBe(200)
 			const catalog = (await res.json()) as { StorefrontType: number; StoreItems: unknown[] }
-			// Les quatre entrées REC BLUE (l'abonnement et les trois bundles) sont ajoutées à la
+			// Les quatre entrées Rec Blue (l'abonnement et les trois bundles) sont ajoutées à la
 			// volée à la lecture, sur les storefronts 1 et 3 : ce test compare les FICHIERS entre
 			// eux, donc il les écarte.
 			return {
@@ -6233,6 +6240,108 @@ describe('econ endpoints', () => {
 			}),
 		})
 		expect(legacyBuy.status).toBe(200)
+	})
+
+	test('the catalog load carries the outfits only the 2023 store sells', async () => {
+		const legacy = sf3.StoreItems as unknown as StoreListing[]
+		const legacyOnly = legacyOnlyAvatarItemListings(storeListings, legacy)
+		// 710 au moment de l'écriture : les tenues que sf3.json vend et sf3-2025 pas.
+		expect(legacyOnly).toHaveLength(710)
+
+		// La clé est `AvatarItemDesc`, donc un article que les DEUX vitrines vendent reste
+		// celui de 2025 : son numéro et son prix sont ce qu'un client moderne parcourt.
+		const modernDescs = new Set(
+			storeListings.map((i) => i.GiftDrop.AvatarItemDesc).filter((desc) => desc !== '')
+		)
+		for (const item of legacyOnly) {
+			expect(modernDescs.has(item.GiftDrop.AvatarItemDesc)).toBe(false)
+		}
+
+		// Deux numéros de 2023 nomment d'AUTRES articles en 2025 : le catalogue ne peut pas
+		// garder les deux sous le même `catalog_id`, donc ceux-là sont renumérotés (et le
+		// listing suit, sinon `purchasableitems` et l'achat ne parleraient pas du même article).
+		const modernIds = new Set(storeListings.map((i) => i.PurchasableItemId))
+		for (const clash of [12130, 12143]) {
+			const clash2023 = legacy.find((i) => i.PurchasableItemId === clash)
+			expect(clash2023, String(clash)).toBeDefined()
+			expect(modernIds.has(clash), String(clash)).toBe(true)
+			const moved = legacyOnly.find(
+				(i) => i.GiftDrop.AvatarItemDesc === clash2023!.GiftDrop.AvatarItemDesc
+			)
+			expect(moved?.PurchasableItemId, String(clash)).toBeGreaterThanOrEqual(
+				LEGACY_AVATAR_ITEM_ID_BASE
+			)
+		}
+		for (const item of legacyOnly) {
+			expect(modernIds.has(item.PurchasableItemId)).toBe(false)
+		}
+
+		// Et le chargement reste sain : aucun conflit de clé, un `catalog_id` par ligne.
+		const loaded = buildCatalogLoad([...storeListings, ...legacyOnly])
+		expect(loaded.collisions).toEqual([])
+		const kindColumn = CATALOG_INSERT_COLUMNS.indexOf('kind')
+		const idColumn = CATALOG_INSERT_COLUMNS.indexOf('catalog_id')
+		const avatarItems = loaded.rows.filter((r) => r.values[kindColumn] === CatalogKind.AvatarItem)
+		expect(avatarItems.length).toBe(
+			buildCatalogLoad(storeListings).rows.filter(
+				(r) => r.values[kindColumn] === CatalogKind.AvatarItem
+			).length + 710
+		)
+		const ids = loaded.rows.map((r) => r.values[idColumn]).filter((id) => id !== null)
+		expect(new Set(ids).size).toBe(ids.length)
+	})
+
+	test('an outfit only the 2023 store sells buys on a newer build, not on the 2023 one', async () => {
+		const legacy = sf3.StoreItems as unknown as StoreListing[]
+		const legacyOnly = legacyOnlyAvatarItemListings(storeListings, legacy)
+		const tokenPrice = (listing: StoreListing) =>
+			listing.Prices.find((p) => p.CurrencyType === 2)!.Price
+		// Un des articles RENUMÉROTÉS : son numéro de catalogue n'existe ni dans sf3.json ni dans
+		// sf3-2025.json, donc l'achat ne peut passer que par le catalogue — ce qui est justement
+		// ce que ce test vérifie, et seulement pour les builds qui sont servis par 2025.
+		const item = legacyOnly.find(
+			(i) =>
+				i.PurchasableItemId >= LEGACY_AVATAR_ITEM_ID_BASE &&
+				i.Prices.some((p) => p.CurrencyType === 2 && p.StorefrontSaleData === null)
+		)
+		expect(item).toBeDefined()
+		const price = tokenPrice(item!)
+
+		// La ligne que `runx catalog load` écrit, telle quelle.
+		const row = buildCatalogLoad([...storeListings, ...legacyOnly]).rows.find(
+			(r) => r.key === item!.GiftDrop.AvatarItemDesc
+		)
+		expect(row).toBeDefined()
+		await env.DB.prepare(
+			`INSERT OR IGNORE INTO catalog (${CATALOG_INSERT_COLUMNS.join(', ')})
+			 VALUES (${CATALOG_INSERT_COLUMNS.map((_, i) => `?${i + 1}`).join(', ')})`
+		)
+			.bind(...row!.values.map((v) => v ?? null))
+			.run()
+
+		// Le nom résout, casse comprise : c'est par là qu'un bundle nomme ses pièces.
+		expect(
+			await getCatalogItemByName(env.DB, item!.GiftDrop.FriendlyName.toUpperCase())
+		).toMatchObject({ item_key: item!.GiftDrop.AvatarItemDesc })
+
+		const buy = async (version: string) =>
+			exports.default.fetch(`${ORIGIN}/api/storefronts/v2/buyItem`, {
+				method: 'POST',
+				headers: {
+					...((await bearer('47', undefined, version)) as Record<string, string>),
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify({
+					StorefrontType: 3,
+					PurchasableItemId: item!.PurchasableItemId,
+					CurrencyType: 2,
+					RequestedPrice: price,
+				}),
+			})
+		// 2025 : la page ne le liste pas, mais le catalogue le porte, donc l'achat passe.
+		expect((await buy('20250718.01')).status).toBe(200)
+		// 2023 : il achète avec les numéros de sf3.json, où ce nouvel id n'existe pas.
+		expect((await buy('20230414')).status).toBe(404)
 	})
 
 	test('sf3 is the frozen 2023 store; sf3-2025 is the 2025 dump with its sale stripped', async () => {
@@ -6704,7 +6813,7 @@ describe('econ endpoints', () => {
 			}),
 		})
 
-	test('the REC BLUE Plus item is sold in tokens and grants 30 days of Plus', async () => {
+	test('the Rec Blue Plus item is sold in tokens and grants 30 days of Plus', async () => {
 		const buy = (headers: Record<string, string>) =>
 			exports.default.fetch(`${ORIGIN}/api/storefronts/v2/buyItem`, {
 				method: 'POST',
@@ -6746,7 +6855,9 @@ describe('econ endpoints', () => {
 
 	test('the token bundle is sold in tokens and pays its tokens into a box', async () => {
 		await env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)')
-			.bind(JSON.stringify({ accountId: 328, username: 'BundleTester', displayName: 'BundleTester' }))
+			.bind(
+				JSON.stringify({ accountId: 328, username: 'BundleTester', displayName: 'BundleTester' })
+			)
 			.run()
 		const sub = '328'
 		// Reading the balance once is what seeds an account's starting tokens.
@@ -8402,21 +8513,26 @@ describe('econ endpoints', () => {
 		expect(body.Challenges).toHaveLength(weekly.Challenges.length)
 	})
 
-	test('the rotation is a pure function of the week', async () => {
+	test('the rotation is a pure function of the rotation window', async () => {
 		const at = new Date('2026-08-25T12:00:00Z')
-		// Same instant, same rotation — and any instant in the same week, too. Two players
+		// Same instant, same rotation — and any instant in the same window, too. Two players
 		// served different challenges for one `ChallengeMapId` would disagree about who has
-		// finished the week.
+		// finished it.
 		expect(buildRotation(at)).toEqual(buildRotation(at))
-		const laterSameWeek = new Date('2026-08-26T20:59:59Z')
-		expect(rotationIndex(laterSameWeek)).toBe(rotationIndex(at))
-		expect(buildRotation(laterSameWeek).Challenges).toEqual(buildRotation(at).Challenges)
+		const rotation = buildRotation(at)
+		const start = new Date(`${rotation.StartAt}Z`)
+		const inside = new Date(start.getTime() + 60 * 1000)
+		expect(rotationIndex(inside)).toBe(rotationIndex(at))
+		expect(buildRotation(inside).Challenges).toEqual(rotation.Challenges)
 
-		// …and the week rolls at Wednesday 21:00 UTC, one map id at a time.
-		const nextWeek = new Date('2026-08-26T21:00:00Z')
-		expect(rotationIndex(nextWeek)).toBe(rotationIndex(at) + 1)
-		expect(buildRotation(nextWeek).ChallengeMapId).toBe(buildRotation(at).ChallengeMapId + 1)
-		expect(buildRotation(nextWeek).StartAt).toBe(buildRotation(at).EndAt)
+		// …and the rotation rolls every THREE days (21:00 UTC is the epoch's hour), one map id
+		// at a time — the gift skin changes with it.
+		const period = 3 * 24 * 60 * 60 * 1000
+		expect(new Date(`${rotation.EndAt}Z`).getTime() - start.getTime()).toBe(period)
+		const nextWindow = new Date(start.getTime() + period)
+		expect(rotationIndex(nextWindow)).toBe(rotationIndex(at) + 1)
+		expect(buildRotation(nextWindow).ChallengeMapId).toBe(rotation.ChallengeMapId + 1)
+		expect(buildRotation(nextWindow).StartAt).toBe(rotation.EndAt)
 	})
 
 	test('the weekly gift pool leaves out the sandbox dice', async () => {
@@ -8479,8 +8595,8 @@ describe('econ endpoints', () => {
 	test('every generated week is five valid, distinct challenges', async () => {
 		// Walk two years of rotations: the pool, the constraints and the tree builders all have
 		// to hold for every week, not just this one.
-		for (let week = 0; week < 104; week++) {
-			const at = new Date(Date.UTC(2026, 0, 7, 21, 0, 0) + week * 7 * 24 * 60 * 60 * 1000)
+		for (let week = 0; week < 243; week++) {
+			const at = new Date(Date.UTC(2026, 0, 7, 21, 0, 0) + week * 3 * 24 * 60 * 60 * 1000)
 			const rotation = buildRotation(at)
 			const where = `week ${week}`
 			expect(rotation.Challenges, where).toHaveLength(5)
@@ -8505,6 +8621,35 @@ describe('econ endpoints', () => {
 			}
 		}
 	})
+
+	test('every challenge family ships, not only the ones a single week happens to draw', async () => {
+		// Six families share five slots, so any one of them can miss a given week — but a family
+		// that NEVER appears is a room whose `kinds` list forgot it, which no one-week assertion
+		// would catch (and which would leave the new objectives dead code).
+		const events = new Set<number>()
+		for (let week = 0; week < 243; week++) {
+			const at = new Date(Date.UTC(2026, 0, 7, 21, 0, 0) + week * 3 * 24 * 60 * 60 * 1000)
+			for (const challenge of buildRotation(at).Challenges)
+				for (const id of eventIdsOf(challenge.Config)) events.add(id)
+		}
+		// GameEnd, EliminatedOtherPlayer, EliminatedAI, PickedUpTool, Score — `win` is the only
+		// family that isn't a counter, so it carries GameEnd too.
+		expect([...events].sort((a, b) => a - b)).toEqual([2, 4, 5, 6, 7])
+	})
+
+	/** Every `ct:6` event id in a rule tree, however deep the tree nests them. */
+	function eventIdsOf(config: string): number[] {
+		const ids: number[] = []
+		const walk = (node: unknown): void => {
+			if (Array.isArray(node)) return node.forEach(walk)
+			if (node === null || typeof node !== 'object') return
+			const record = node as { ct?: number; vs?: number[] }
+			if (record.ct === 6) for (const id of record.vs ?? []) ids.push(id)
+			for (const value of Object.values(record)) walk(value)
+		}
+		walk(JSON.parse(config))
+		return ids
+	}
 
 	/** Every `ct:7` scene id in a rule tree, however deep the tree nests them. */
 	function sceneIdsOf(config: string): string[] {
@@ -9210,9 +9355,7 @@ describe('econ endpoints', () => {
 		expect((await request('rewardType=PostGameActivity&giftContext=Bowling')).status).toBe(200)
 		// `Currency: 0` and not just the context: a level-up box carries the same `GameRewards`
 		// context and now the level's 250 credits, so the context alone would find one of those.
-		const plain = (await giftBoxes('83')).findLast(
-			(b) => b.GiftContext === 50 && b.Currency === 0
-		)
+		const plain = (await giftBoxes('83')).findLast((b) => b.GiftContext === 50 && b.Currency === 0)
 		expect(plain).toMatchObject({ Xp: 10, AvatarItemDesc: '', Currency: 0, GiftContext: 50 })
 
 		// A reward the player already owns is never drawn again: Dodgeball has three rows, so
@@ -9348,6 +9491,16 @@ describe('econ endpoints', () => {
 			})
 		const tokens = () =>
 			getBalance(env.DB, 86, CurrencyType.RecCenterTokens, DEFAULT_STARTING_TOKENS)
+		// La réserve de niveaux du jour est déjà dépensée : ce test mesure le multiplicateur
+		// Plus, pas les 250 crédits qu'un passage de niveau ajoute au solde.
+		await env.DB.prepare(
+			`INSERT INTO progression (account_id, level, xp, levels_day, levels_today)
+			 VALUES (86, 1, 0, ?1, 6)
+			 ON CONFLICT (account_id) DO UPDATE SET level = 1, xp = 0, levels_day = ?1, levels_today = 6`
+		)
+			.bind(new Date().toISOString().slice(0, 10))
+			.run()
+		await drainFrames()
 		const start = await tokens()
 
 		// FirstActivityOfDay's bonus doubles, still outside the cap.
@@ -11116,7 +11269,7 @@ describe('cai-grant-legacy', () => {
 // ---------------------------------------------------------------------------
 // Pont « boutique du site » : le catalogue, la garde-robe et l'achat que l'app iOS
 // installable appelle. Aucun jeton de joueur ne circule — le jeton de pont autorise — et
-// le prix n'est jamais envoyé par le client : il est relu ici, réduction REC BLUE Plus
+// le prix n'est jamais envoyé par le client : il est relu ici, réduction Rec Blue Plus
 // comprise, puis débité par le MÊME `spendCurrency` que le jeu.
 // ---------------------------------------------------------------------------
 describe('site bridge: la boutique depuis le site', () => {
@@ -11135,15 +11288,15 @@ describe('site bridge: la boutique depuis le site', () => {
 	async function drainFrames() {
 		return (
 			env.RECFLARE_NOTIFICATIONS_HUB.getByName('global') as unknown as {
-				drainFrames(): Promise<
-					Array<{ accountId: number; payload: Record<string, unknown> }>
-				>
+				drainFrames(): Promise<Array<{ accountId: number; payload: Record<string, unknown> }>>
 			}
 		).drainFrames()
 	}
 
 	test('le catalogue est servi aux prix du catalogue, sans jeton de joueur', async () => {
-		const res = await exports.default.fetch(`${ORIGIN}/api/site/storefront?storefront=3`, { headers })
+		const res = await exports.default.fetch(`${ORIGIN}/api/site/storefront?storefront=3`, {
+			headers,
+		})
 		expect(res.status, await res.clone().text()).toBe(200)
 		const body = (await res.json()) as {
 			items: Array<{ id: number; price: number; name: string }>
@@ -11177,7 +11330,11 @@ describe('site bridge: la boutique depuis le site', () => {
 			body: JSON.stringify({ username: 'pontboutique', storefront: 3, item: 1195 }),
 		})
 		expect(buy.status, await buy.clone().text()).toBe(200)
-		const bought = (await buy.json()) as { charged: number; balance: number; item: { name: string } }
+		const bought = (await buy.json()) as {
+			charged: number
+			balance: number
+			item: { name: string }
+		}
 		expect(bought.charged).toBe(5000)
 		expect(bought.balance).toBe(before - 5000)
 
@@ -11208,7 +11365,7 @@ describe('site bridge: la boutique depuis le site', () => {
 		expect(body.items.some((item) => item.name === 'Permanent Hair Dye (Rebel Rose)')).toBe(true)
 	})
 
-	test('un membre REC BLUE Plus paie 10 % de moins — le seul rabais du serveur', async () => {
+	test('un membre Rec Blue Plus paie 10 % de moins — le seul rabais du serveur', async () => {
 		const account = await createAccount(env.DB, {
 			username: 'pontplus',
 			displayName: 'Pont Plus',
@@ -11248,6 +11405,116 @@ describe('site bridge: la boutique depuis le site', () => {
 		expect(buy.status).toBe(400)
 		expect(await balanceOf('pontpauvre')).toBe(before)
 	})
+	test('le catalogue de cadeaux liste la vitrine entière, prix ou non', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/site/catalog?storefront=3`, { headers })
+		expect(res.status, await res.clone().text()).toBe(200)
+		const body = (await res.json()) as {
+			storefronts: number[]
+			items: Array<{ id: number; name: string; price: number | null }>
+		}
+		expect(body.items.length).toBeGreaterThan(200)
+		expect(body.storefronts).toContain(401)
+		expect(body.items.find((item) => item.id === 1195)?.price).toBe(5000)
+
+		// Une vitrine que l'administration n'a pas la possibilité d'offrir est refusée.
+		const unknown = await exports.default.fetch(`${ORIGIN}/api/site/catalog?storefront=9999`, {
+			headers,
+		})
+		expect(unknown.status).toBe(400)
+	})
+
+	test('un cadeau de l’administration entre dans la boîte sans rien débiter', async () => {
+		await createAccount(env.DB, { username: 'pontcadeau', displayName: 'Pont Cadeau' })
+		const before = await balanceOf('pontcadeau')
+		await drainFrames()
+
+		const res = await exports.default.fetch(`${ORIGIN}/api/site/gift-item`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({
+				username: 'pontcadeau',
+				storefront: 3,
+				item: 1195,
+				message: 'Cadeau de l’administration',
+			}),
+		})
+		expect(res.status, await res.clone().text()).toBe(200)
+		const body = (await res.json()) as { giftId: number; item: { name: string } }
+		expect(body.giftId).toBeGreaterThan(0)
+		expect(body.item.name).toBe('Permanent Hair Dye (Rebel Rose)')
+
+		// Le client voit la boîte s'ouvrir : c'est la frame d'un achat, avec le message donné.
+		const frames = await drainFrames()
+		const box = frames.find(
+			(frame) => typeof frame.payload.Id === 'number' && (frame.payload.Id as number) > 0
+		)
+		expect(box, 'la boîte du joueur est poussée').toBeDefined()
+		expect(box!.payload.Message).toBe('Cadeau de l’administration')
+
+		// Un don ne coûte rien, et l'objet est bien dans la garde-robe.
+		expect(await balanceOf('pontcadeau')).toBe(before)
+		const inventory = await exports.default.fetch(
+			`${ORIGIN}/api/site/inventory?username=pontcadeau`,
+			{ headers }
+		)
+		const owned = (await inventory.json()) as { items: Array<{ name: string }> }
+		expect(owned.items.some((item) => item.name === 'Permanent Hair Dye (Rebel Rose)')).toBe(true)
+	})
+
+	test('un cadeau pour un compte inconnu est refusé', async () => {
+		const res = await exports.default.fetch(`${ORIGIN}/api/site/gift-item`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ username: 'personne-ici', storefront: 3, item: 1195 }),
+		})
+		expect(res.status).toBe(404)
+	})
+
+	test('une quantité n’empile que ce qui s’empile, et dans une seule boîte', async () => {
+		const account = await createAccount(env.DB, {
+			username: 'pontstack',
+			displayName: 'Pont Stack',
+		})
+
+		// Un consommable : les exemplaires tiennent dans une boîte, comme une ligne groupée.
+		const stack = await exports.default.fetch(`${ORIGIN}/api/site/gift-item`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ username: 'pontstack', storefront: 3, item: 2168, quantity: 3 }),
+		})
+		expect(stack.status, await stack.clone().text()).toBe(200)
+		const stacked = (await stack.json()) as { quantity: number; stacks: boolean }
+		expect(stacked.quantity).toBe(3)
+		expect(stacked.stacks).toBe(true)
+		const consumables = await env.DB.prepare(
+			'SELECT COALESCE(SUM(count), 0) AS total FROM consumable WHERE account_id = ?1'
+		)
+			.bind(account.accountId)
+			.first<{ total: number }>()
+		expect(consumables?.total).toBe(3)
+		expect((await getPendingGifts(env.DB, account.accountId)).length).toBe(1)
+
+		// Un objet possédé une seule fois : la quantité retombe à un exemplaire, sans doublon.
+		const single = await exports.default.fetch(`${ORIGIN}/api/site/gift-item`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ username: 'pontstack', storefront: 3, item: 1195, quantity: 5 }),
+		})
+		expect(single.status, await single.clone().text()).toBe(200)
+		const once = (await single.json()) as { quantity: number; stacks: boolean }
+		expect(once.quantity).toBe(1)
+		expect(once.stacks).toBe(false)
+		expect((await getPendingGifts(env.DB, account.accountId)).length).toBe(2)
+
+		// Hors bornes : refusé, et rien n'entre dans la boîte.
+		const refused = await exports.default.fetch(`${ORIGIN}/api/site/gift-item`, {
+			method: 'POST',
+			headers,
+			body: JSON.stringify({ username: 'pontstack', storefront: 3, item: 2168, quantity: 0 }),
+		})
+		expect(refused.status).toBe(400)
+		expect((await getPendingGifts(env.DB, account.accountId)).length).toBe(2)
+	})
 })
 describe('room boosts', () => {
 	// The 2026 client spends a Room Boost through the ordinary consume route, once per unit, with
@@ -11273,6 +11540,10 @@ describe('room boosts', () => {
 			)?.count ?? 0
 		const first = '6f1d7a52-2c55-4b0e-9a8e-4f6a1c3b2d10'
 		const second = '0b9e3c4d-7a1f-4e2b-8c5d-1a2b3c4d5e6f'
+		const hub = env.RECFLARE_NOTIFICATIONS_HUB.getByName('global') as unknown as {
+			drainFrames(): Promise<Array<{ accountId: number; notificationType: string; payload: Record<string, unknown>; ephemeral?: boolean }>>
+		}
+		await hub.drainFrames()
 
 		const id = await grantConsumable(env.DB, 701, ROOM_BOOST_DESC, 10)
 		expect(
@@ -11280,6 +11551,11 @@ describe('room boosts', () => {
 		).toBe(200)
 		expect(await boosts()).toEqual([{ account_id: 701, request_id: first, amount: 1 }])
 		expect(await owned(id)).toBe(9)
+		const frames = await hub.drainFrames()
+		expect(frames).toEqual(expect.arrayContaining([
+			expect.objectContaining({ accountId: 701, notificationType: NotificationType.RoomBoosted, ephemeral: true, payload: { RequestId: first, RoomId: 2511, AccountId: 701 } }),
+			expect.objectContaining({ accountId: 701, notificationType: NotificationType.RoomBoostCountUpdated, ephemeral: true, payload: { RoomId: 2511, GlobalBoostCount: 1 } }),
+		]))
 
 		// The client retries a consume it got no answer to: the same RequestId spends nothing.
 		await consume({ Id: id, DeltaCount: 1, RequestId: first, RoomId: 2511 })

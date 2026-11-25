@@ -1551,10 +1551,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare chat',
+					title: 'REC BLUE chat',
 					version: '1.0.0',
 					description: [
-						'Chat threads and messages for recflare, a private-server reimplementation of the Rec',
+						'Chat threads and messages for REC BLUE, a private-server reimplementation of the Rec',
 						'Room backend. A thread is a conversation — a DM pair, a named group, or a system',
 						'thread — and membership is both the authorization gate and the `playerIds` the client',
 						'renders. Threads, membership and messages are D1-backed; every message also fans out',

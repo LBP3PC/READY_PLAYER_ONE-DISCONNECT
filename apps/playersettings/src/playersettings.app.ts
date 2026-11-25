@@ -21,6 +21,7 @@ import {
 } from './openapi'
 
 import type { Context } from 'hono'
+import type { z } from 'zod'
 import type { App } from './context'
 
 /**
@@ -224,7 +225,7 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return unauthorized(c)
 
-			const storedSettings = async (): Promise<PlayerSettingEntry[]> => {
+			const storedSettings = async (): Promise<Array<z.infer<typeof PlayerSettingEntry>>> => {
 				const stored =
 					(await c.env.RECFLARE_PLAYER_SETTINGS.get<Record<string, string>>(
 						`player:${id}`,
@@ -306,10 +307,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare playersettings',
+					title: 'REC BLUE playersettings',
 					version: '1.0.0',
 					description: [
-						'The player key/value settings bag for recflare, a private-server reimplementation of',
+						'The player key/value settings bag for REC BLUE, a private-server reimplementation of',
 						'the Rec Room backend. The client reads these on load and writes them back as the',
 						'player toggles options; they are stored in a per-player KV map, seeded with the',
 						'reference defaults on a player’s first read.',

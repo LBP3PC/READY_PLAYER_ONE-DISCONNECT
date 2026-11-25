@@ -106,6 +106,24 @@ export async function validateAndGetAccountId(
 }
 
 /**
+ * Validate the credential a Photon client presents to a custom-auth endpoint and
+ * return its account id. The client sends the same HS256 token the server minted
+ * for it (`accessToken` on the login token or `photonAuthToken` from
+ * `/player/connection-info`), so its `sub` is the identity Photon should use.
+ * Returns `null` for a malformed, mis-signed, expired, or non-account token.
+ */
+export async function validatePhotonAuthToken(
+	token: string,
+	secret: string
+): Promise<number | null> {
+	const accountId = await getAccountIdFromToken(token, secret)
+	if (!accountId) return null
+	if (!/^[1-9]\d*$/.test(accountId)) return null
+	const id = Number(accountId)
+	return Number.isSafeInteger(id) ? id : null
+}
+
+/**
  * Validate a request's bearer token and return its `role` claim — the array of role
  * strings stamped by {@link generateToken} (e.g. `['gameClient', 'moderator']`) — or
  * `null` when the request carries no valid token (missing/malformed/expired). A valid
@@ -133,9 +151,9 @@ export async function validateAndGetRoles(
 
 /**
  * Whether a request's bearer token says the caller has Rec Room Plus — the `rn.plus`
- * claim stamped by {@link generateToken} from `account.hasPlus`. This is the ONE way Plus
- * is decided (see `econ`'s `isSubscriber`); nothing re-reads the account for it, which is
- * why a freshly-claimed player must sign in again before it applies.
+ * claim stamped by {@link generateToken} from `account.hasPlus`. It is the FAST path only:
+ * `econ`'s `isSubscriber` falls back to the account row when the claim is absent, so a Plus
+ * granted after login still applies without signing in again.
  *
  * False for a missing, malformed or expired token, and false for a valid token that
  * simply carries no claim — the two are not worth telling apart, since neither is a

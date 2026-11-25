@@ -724,7 +724,7 @@ export const RoleRequest = z.object({
 	role: z
 		.string()
 		.describe(
-			'The role tier: 10 Host, 20 Moderator. 30 CoOwner and 255 Creator are refused on a ' +
+			'The role tier: 10 Host, 20 Moderator, 25 Contributor. 30 CoOwner and 255 Creator are refused on a ' +
 				'grant — co-ownership is invited. Answering your own invite, it must equal the ' +
 				'standing `InvitedRole`, or be `0` to decline'
 		),
@@ -737,7 +737,7 @@ export const CreatorRequest = z.object({
 
 /** `PUT /rooms/{roomId}/roles/{accountId}/invite`. */
 export const InviteRoleRequest = z.object({
-	role: z.string().describe('The role tier offered: 10 Host, 20 Moderator, 30 CoOwner'),
+	role: z.string().describe('The role tier offered: 10 Host, 20 Moderator, 25 Contributor, 30 CoOwner'),
 })
 
 /** `POST /rooms/{roomId}/bans` — the player to ban from the room. */

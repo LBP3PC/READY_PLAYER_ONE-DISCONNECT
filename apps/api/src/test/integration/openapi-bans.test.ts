@@ -1,7 +1,8 @@
 import { env } from 'cloudflare:test'
+import { recordAccountIp } from '@repo/domain'
 import { exports } from 'cloudflare:workers'
 import '../../api.app'
-import { banEvasionMatch, resolveBan } from '../../bans-db'
+import { banEvasionMatch, linkedAccounts, resolveBan } from '../../bans-db'
 import { banFromReport, createReport } from '../../reports-db'
 import { beforeAll, describe, expect, test } from 'vitest'
 import { ORIGIN, setupSchema } from './support/harness'
@@ -444,4 +445,36 @@ describe('ban evasion', () => {
 		expect(banEvasionMatch('ipv6')).toEqual({ ip: false, platform: false })
 		expect(banEvasionMatch('ip,typo')).toEqual({ ip: true, platform: false })
 	})
+
+	test('an IP in either account’s history is matched', async () => {
+		await account(7014, { signupIp: '203.0.113.14', lastLoginIp: '203.0.113.15' })
+		await recordAccountIp(env.DB, 7014, '203.0.113.16')
+		await ban(7014)
+		// Shares nothing with the banned blob; shares the history address, in its own history.
+		await account(7015, { signupIp: '198.51.100.15', lastLoginIp: '198.51.100.16' })
+		await recordAccountIp(env.DB, 7015, '203.0.113.16')
+		// Shares the banned account's history address as its own signup IP.
+		await account(7016, { signupIp: '203.0.113.16' })
+		// Shares the banned BLOB's address, through its own history only.
+		await account(7017, { signupIp: '198.51.100.17' })
+		await recordAccountIp(env.DB, 7017, '203.0.113.15')
+		// Same networks as none of them.
+		await account(7018, { signupIp: '198.51.100.18' })
+		await recordAccountIp(env.DB, 7018, '198.51.100.19')
+
+		for (const id of [7015, 7016, 7017]) {
+			expect(await resolveBan(env.DB, id), String(id)).toMatchObject({
+				via: 'ip',
+				bannedAccountId: 7014,
+			})
+		}
+		expect(await resolveBan(env.DB, 7018)).toBeNull()
+		// The preview reads the same sources, naming the address each match was made on.
+		expect(await linkedAccounts(env.DB, 7014)).toEqual([
+			{ accountId: 7015, username: 'Evader7015', via: 'ip', value: '203.0.113.16' },
+			{ accountId: 7016, username: 'Evader7016', via: 'ip', value: '203.0.113.16' },
+			{ accountId: 7017, username: 'Evader7017', via: 'ip', value: '203.0.113.15' },
+		])
+	})
+
 })

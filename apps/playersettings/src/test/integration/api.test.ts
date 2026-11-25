@@ -93,15 +93,49 @@ describe('playersettings endpoints', () => {
 		expect(stored?.['Recroom.OOBE']).toBe('77')
 	})
 
-	it('GET /playersettings reflects a value written by PUT', async () => {
+	it('GET /playersettings keeps a written value and tops it up with the defaults it lacks', async () => {
 		await SELF.fetch(
 			`${ORIGIN}/playersettings`,
 			putForm({ key: 'PlayerSessionCount', value: '99' }, await bearer('101'))
 		)
 		const res = await SELF.fetch(`${ORIGIN}/playersettings`, { headers: await bearer('101') })
 		const settings = (await res.json()) as Array<{ Key: string; Value: string }>
-		// PUT created the only entry, so GET returns it without seeding defaults.
-		expect(settings).toEqual([{ PlayerId: 101, Key: 'PlayerSessionCount', Value: '99' }])
+		const byKey = Object.fromEntries(settings.map((s) => [s.Key, s.Value]))
+		expect(byKey['PlayerSessionCount']).toBe('99')
+		expect(byKey['ShowNames']).toBe('True')
+		expect(byKey['ShowOwnNames']).toBe('True')
+	})
+
+	it('GET /playersettings fills a map stored before the nametag defaults existed', async () => {
+		// The account that predates ShowNames/ShowOwnNames: without them the client draws no
+		// nametag at all, so the read has to add them to the stored map, not just to a new one.
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:102',
+			JSON.stringify({ 'Recroom.OOBE': '77', TUTORIAL_COMPLETE_MASK: '11' })
+		)
+		const res = await SELF.fetch(`${ORIGIN}/playersettings`, { headers: await bearer('102') })
+		const settings = (await res.json()) as Array<{ Key: string; Value: string }>
+		const byKey = Object.fromEntries(settings.map((s) => [s.Key, s.Value]))
+		expect(byKey['ShowNames']).toBe('True')
+		expect(byKey['ShowOwnNames']).toBe('True')
+		expect(byKey['ShowOwnNameInThirdPerson']).toBe('True')
+		expect(byKey['Recroom.OOBE']).toBe('77')
+
+		const stored = await env.RECFLARE_PLAYER_SETTINGS.get<Record<string, string>>(
+			'player:102',
+			'json'
+		)
+		expect(stored?.['ShowOwnNames']).toBe('True')
+	})
+
+	it('GET /playersettings never overwrites an explicit nametag opt-out', async () => {
+		await env.RECFLARE_PLAYER_SETTINGS.put(
+			'player:103',
+			JSON.stringify({ 'Recroom.OOBE': '77', ShowOwnNames: 'False' })
+		)
+		const res = await SELF.fetch(`${ORIGIN}/playersettings`, { headers: await bearer('103') })
+		const settings = (await res.json()) as Array<{ Key: string; Value: string }>
+		expect(settings.find((s) => s.Key === 'ShowOwnNames')?.Value).toBe('False')
 	})
 
 	it('PUT /playersettings 401s without a token', async () => {
@@ -203,6 +237,7 @@ describe('playersettings endpoints', () => {
 	it('PUT /playersettings 200s with no parseable settings', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/playersettings`, putForm({}, await bearer('9')))
 		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual([])
 	})
 
 	it('DELETE /playersettings 401s without a token', async () => {

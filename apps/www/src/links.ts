@@ -8,10 +8,10 @@
  */
 
 /** The community Discord — the join instructions and the build both live there. */
-export const DISCORD_INVITE = 'https://discord.gg/recblue'
+export const DISCORD_INVITE = 'https://discord.gg/tswFcZ5DD3'
 
 /** Where the stage's "Download for PC" button goes: the client's release listing. */
-export const DOWNLOAD_URL = 'https://github.com/LBP3PC/READY_PLAYER_ONE-DISCONNECT/releases'
+export const DOWNLOAD_URL = 'https://recblue.net/#telecharger'
 
 /** The stage's "Download for Quest" button: the build's listing on the Meta store. */
 export const QUEST_DOWNLOAD_URL = 'https://www.meta.com/s/28NxXQCJtP'
@@ -34,4 +34,4 @@ export const ISSUES_URL = `${SOURCE_REPO}/issues/new`
  * are free and open to anyone in any region — which is what VRC.Privacy.4 asks for. Set
  * it to a real, monitored mailbox and the policy adds it as the preferred contact.
  */
-export const PRIVACY_EMAIL: string = 'privacy@recblue.net'
+export const PRIVACY_EMAIL: string = 'contact@recblue.net'

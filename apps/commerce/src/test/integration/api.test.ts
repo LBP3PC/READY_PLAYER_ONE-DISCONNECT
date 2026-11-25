@@ -57,8 +57,21 @@ describe('commerce endpoints', () => {
 		}
 	})
 
+
 	it('GET /purchasecampaign/allcurrent/v2 returns []', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/purchasecampaign/allcurrent/v2`)
+		expect(res.status).toBe(200)
+		expect(await res.json()).toEqual([])
+	})
+
+	it('GET /purchasecampaign/allcurrent/v2 stays a bare array for a 2025 token', async () => {
+		const payload = btoa(JSON.stringify({ 'rn.ver': '20250718.01' }))
+			.replace(/=+$/, '')
+			.replace(/\+/g, '-')
+			.replace(/\//g, '_')
+		const res = await SELF.fetch(`${ORIGIN}/purchasecampaign/allcurrent/v2`, {
+			headers: { Authorization: `Bearer x.${payload}.x` },
+		})
 		expect(res.status).toBe(200)
 		expect(await res.json()).toEqual([])
 	})

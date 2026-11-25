@@ -100,13 +100,25 @@ bun runx catalog check            # validate the store file without touching a d
 ```
 
 Fills econ's `catalog` table from `apps/econ/static/storefronts/sf3-2025.json`, the 2025
-store as the game is served it, and nothing else. Re-run it whenever that file changes (after
-`runx storefront build`). Each row's `catalog_id` is its listing's `PurchasableItemId` and its
-`listing` column the listing verbatim, which is what
-`POST /api/storefronts/v1/purchasableitems` serves. Avatar items, consumables, skins and
-first-party custom avatar items all load; loot boxes, token bundles and consumable packs do
-not. A merge leaves rows the file no longer lists in place with no `catalog_id` or `listing`;
-`--replace` deletes them. The inventory does not read this table, so either is safe.
+store as the game is served it, PLUS the avatar items every other served page sells and it
+does not — the frozen 2023 general store (`sf3.json`, 710 outfits) and the Rec Center shop
+(`sf1.json`, 37 laser-tag and RECS outfits), 747 in all. Re-run it whenever
+any of those pages changes (after `runx storefront build`; `sf3.json` never changes). A row
+keeps its 2025 entry when two pages list the same item, since that is the page a modern
+client browses; an outfit whose own number 2025 uses for a DIFFERENT item is renumbered from
+2,000,000 (`LEGACY_AVATAR_ITEM_ID_BASE`), and its listing carries the new number. Each row's
+`catalog_id` is its listing's `PurchasableItemId` and its `listing` column the listing
+verbatim, which is what `POST /api/storefronts/v1/purchasableitems` serves. Avatar items,
+consumables, skins and first-party custom avatar items all load; loot boxes, token bundles
+and consumable packs do not. A merge leaves rows no page lists any more in place with
+no `catalog_id` or `listing`; `--replace` deletes them. The inventory does not read this
+table, so either is safe.
+
+Those outfits are also what the clothing rows (`headwearitems`, `topsitems`, `handsitems`,
+`hairitems`, …) and the by-name resolution of a gift read, and a newer client can buy one
+through storefront 3 even though that page does not list it (the purchase resolves against
+the catalog at base price, for the 2025 builds only). A 2023 client keeps buying from its own
+`sf3.json`.
 
 ### `cai-load` — load the first-party custom avatar items
 

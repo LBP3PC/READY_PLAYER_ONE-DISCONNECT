@@ -1489,7 +1489,7 @@ const app = new Hono<App>()
 				'VERIFIED identity is ever linked. Two platforms can be verified. Steam (`0`) posts a',
 				'Steam-signed `platform_auth` ticket, checked offline; the SteamID64 it carries',
 				'replaces the client-supplied `platform_id`. Meta/Oculus (`1`) posts `platform_auth`',
-				'as `{"Nonce":…,"AppId":…}`, which recflare sends to Meta together with the posted',
+				'as `{"Nonce":…,"AppId":…}`, which Rec Blue sends to Meta together with the posted',
 				'`platform_id` — validation is what binds the nonce to that user id, so a spoofed id',
 				'fails. Meta logins therefore need the app secret (`META_APP_SECRET`) and answer 500',
 				'when it is unset. The first identity linked also becomes the account’s primary',
@@ -2780,10 +2780,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'recflare auth',
+					title: 'REC BLUE auth',
 					version: '1.0.0',
 					description: [
-						'Authentication and token issuance for recflare, a private-server reimplementation',
+						'Authentication and token issuance for REC BLUE, a private-server reimplementation',
 						'of the Rec Room backend.',
 					].join('\n'),
 				},

@@ -1223,7 +1223,9 @@ export function roleRequiresInvite(role: number): boolean {
  * owner's to give.
  *
  * Returns null, writing nothing, for a tier that {@link roleRequiresInvite} — nobody can
- * force-add a co-owner, whoever is asking. The rule lives HERE rather than in the route that
+ * force-add a co-owner, whoever is asking. An owner cannot be demoted this way, and only
+ * the owner may demote a co-owner, just as with {@link removeRoomRole}.
+ * The rule lives HERE rather than in the route that
  * currently calls this, because it is an invariant of the room's `Roles` and not a policy of
  * one endpoint: the only way a `Role` of {@link Role.CoOwner} may ever appear on an entry is
  * {@link answerRoomRoleInvite} promoting an `InvitedRole` the room's owner offered.
@@ -1244,6 +1246,8 @@ export async function setRoomRole(
 
 	const roles = roomRoles(room)
 	const existing = roles.find((r) => r.AccountId === targetAccountId)
+	if (room.CreatorAccountId === targetAccountId || existing?.Role === Role.Creator) return null
+	if (existing?.Role === Role.CoOwner && !isRoomOwner(room, changedByAccountId)) return null
 	if (existing) {
 		existing.Role = role
 		existing.LastChangedByAccountId = changedByAccountId
@@ -1426,6 +1430,11 @@ export async function answerRoomRoleInvite(
 	// `Role.None` is "nothing pending" — the resting state of every entry, and what an
 	// already-answered invite leaves behind, so neither answer can be replayed.
 	if (entry.InvitedRole === Role.None) return null
+	// An invite can outlive an ownership transfer. Answering it must not remove or
+	// demote the new owner's Creator entry; ownership moves only by transfer.
+	if ((room.CreatorAccountId === accountId || entry.Role === Role.Creator) && role !== Role.Creator) {
+		return null
+	}
 
 	if (role === Role.None) {
 		roles.splice(index, 1)
@@ -1453,8 +1462,10 @@ export async function answerRoomRoleInvite(
  * So an entry added here starts at {@link Role.None} — no role yet, only an offer — and an
  * account who already holds a role keeps it while a higher one is pending.
  *
+ * Owners cannot be invited, and co-owners may only be invited by an owner: a lower
+ * offer could otherwise bypass the same protections as a direct role change.
  * Like {@link answerRoomRoleInvite}, the caller supplies the already-loaded room to
- * avoid a re-read, and the whole room JSON is rewritten. Returns the updated room.
+ * avoid a re-read, and the whole room JSON is rewritten. Returns null on a protected target.
  */
 export async function inviteRoomRole(
 	db: D1Database,
@@ -1463,9 +1474,11 @@ export async function inviteRoomRole(
 	invitedRole: number,
 	changedByAccountId: number,
 	room: Room
-): Promise<Room> {
+): Promise<Room | null> {
 	const roles = roomRoles(room)
 	const existing = roles.find((r) => r.AccountId === targetAccountId)
+	if (room.CreatorAccountId === targetAccountId || existing?.Role === Role.Creator) return null
+	if (existing?.Role === Role.CoOwner && !isRoomOwner(room, changedByAccountId)) return null
 	if (existing) {
 		existing.InvitedRole = invitedRole
 		existing.LastChangedByAccountId = changedByAccountId
@@ -3139,16 +3152,15 @@ export async function getSubRoomSaveById(
  * STRING, not a boolean — usually `"True"`/`"False"`, but a permission whose UI isn't a
  * True/False picker carries something else, so it is stored and served verbatim. `Role`
  * is the tier the entry applies to (0 = everyone, 30 = co-owner, …). `Permission` + `Role`
- * identify an entry: the client PUTs the pair it wants changed. Each pair replaces
- * only that role's own default; overrides never supply values for other roles.
+ * identify an entry: the client PUTs the pair it wants changed. A stored override also
+ * supplies higher roles until a nearer override replaces it.
  *
  * `Override` is the row's own existence, not data: the client's UI is a checkbox ("is
  * this permission overridden in this subroom?") plus a True/False picker for the value.
- * Unchecking it means "fall back to the default", so an entry arriving with
- * `Override: false` DELETES the stored row rather than storing anything. Every stored
- * entry is therefore an override and reads back `Override: true` at its own role; the
- * token table resolves role defaults with `Override: true` as well, to stop native
- * cross-role inheritance. Those resolved defaults are not persisted as overrides.
+ * Unchecking it means "fall back to the inherited value or default", so an entry arriving
+ * with `Override: false` DELETES the stored row rather than storing anything. Every stored
+ * entry reads back `Override: true` at its own role; inherited manager rows use `false`.
+ * Those resolved values are not persisted as overrides.
  */
 export interface RoomPermission {
 	Permission: string
@@ -3201,8 +3213,8 @@ export async function getSubRoomPermissions(
  *
  * `Override` decides which way an entry goes, mirroring the checkbox the client draws
  * next to each permission: true STORES the `Value` for that pair (overwriting whatever
- * was there), false CLEARS it, so the pair falls back to the photon access token's
- * default. Clearing a pair that was never overridden is a no-op.
+ * was there), false CLEARS it, so the pair falls back to the inherited value or default.
+ * Clearing a pair that was never overridden is a no-op.
  */
 export async function setSubRoomPermissions(
 	db: D1Database,
@@ -4672,6 +4684,52 @@ export async function getPlayerDormRoom(
 	accountId: number
 ): Promise<Room> {
 	return (await getPickedDormRoom(db, settings, accountId)) ?? getOrCreateDormRoom(db, accountId)
+}
+
+/**
+ * Renomme le dortoir provisionné d'un compte après un changement de pseudo : son nom
+ * porte le pseudo du propriétaire (`@<username>'s Dorm`), sinon il reste figé sur
+ * l'ancien — c'est ce qui a laissé un dortoir au pseudo de quelqu'un d'autre.
+ *
+ * Les instances en cours et la présence active portent une COPIE du nom, donc elles
+ * suivent dans le même lot. Le filtre `name LIKE '@%'` ne vise que les dortoirs : un nom
+ * de chambre saisi par un joueur ne peut pas commencer par `@` (voir validation.ts).
+ */
+export async function renameDormRoom(
+	db: D1Database,
+	accountId: number,
+	username: string
+): Promise<void> {
+	const name = `@${username}'s Dorm`
+	// Au mieux : un pseudo changé ne doit jamais échouer parce qu'un dortoir n'a pas pu
+	// suivre (base sans ces tables, dortoir absent). La mise à jour du compte, elle, est
+	// déjà écrite quand on arrive ici.
+	try {
+		await db.batch([
+			db
+				.prepare(
+					`UPDATE room SET data = json_set(data, '$.Name', ?2)
+				  WHERE creator_account_id = ?1 AND is_dorm = 1 AND name LIKE '@%'`
+				)
+				.bind(accountId, name),
+			db
+				.prepare(
+					`UPDATE room_instance SET data = json_set(data, '$.name', ?2)
+				  WHERE json_extract(data, '$.roomId') IN
+				        (SELECT room_id FROM room WHERE creator_account_id = ?1 AND is_dorm = 1)`
+				)
+				.bind(accountId, name),
+			db
+				.prepare(
+					`UPDATE presence SET data = json_set(data, '$.roomInstance.name', ?2)
+				  WHERE json_extract(data, '$.accountId') = ?1`
+				)
+				.bind(accountId, name),
+		])
+	} catch {
+		// Rien à faire : le dortoir sera renommé au prochain démarrage du serveur de jeu
+		// (getOrCreateDormRoom) ou par une reprise manuelle.
+	}
 }
 
 export async function getOrCreateDormRoom(db: D1Database, accountId: number): Promise<Room> {

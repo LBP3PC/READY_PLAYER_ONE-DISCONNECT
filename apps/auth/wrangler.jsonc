@@ -59,12 +59,12 @@
 	"observability": {
 		"enabled": false
 	},
-	// The signup caps (MAX_ACCOUNTS_PER_PLATFORM_ID, MAX_ACCOUNTS_PER_IP) are deliberately
-	// NOT set here. They're injected at deploy time from the gitignored .env
-	// (RECFLARE_MAX_ACCOUNTS_*, see .env.example), so tuning them never means editing a
-	// versioned file. Unset — the default — falls back to the DEFAULT_MAX_ACCOUNTS_*
-	// constants in src/auth.app.ts.
+	// REC BLUE autorise les créations sans plafond par plateforme, réseau ou appareil.
+	// Une valeur RECFLARE_MAX_ACCOUNTS_* explicite à la compilation peut les remplacer.
 	"vars": {
+		"MAX_ACCOUNTS_PER_PLATFORM_ID": 0,
+		"MAX_ACCOUNTS_PER_IP": 0,
+		"MAX_ACCOUNTS_PER_DEVICE_ID": 0,
 		"ENVIRONMENT": "development", // overridden during deployment
 		"SENTRY_RELEASE": "unknown", // overridden during deployment
 		// Overridden at deploy time, same as `ns`. The device-login response builds
