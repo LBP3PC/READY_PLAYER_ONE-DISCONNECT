@@ -9,6 +9,8 @@ import {
 } from 'cloudflare:test'
 import { beforeAll, describe, expect, it } from 'vitest'
 
+import { createRoomInstance, getRoomInstance } from '@repo/domain'
+
 import { scheduled } from '../../rooms.app'
 import { setupSchema } from './support/harness'
 
@@ -88,5 +90,32 @@ describe('sweep cron', () => {
 		await waitOnExecutionContext(ctx)
 		expect(await voterIds()).toEqual([])
 		expect(await inviterIds()).toEqual([])
+	})
+
+	it('never hands the id of a swept instance to the next session', async () => {
+		// The sweep deletes empty instances, and the newest row is exactly the one `MAX(id) + 1`
+		// would hand back. Ids come from a high-water mark instead: the client keys a room
+		// transition off a CHANGING `roomInstanceId`, so a recreated session must not inherit the
+		// number of the one that vanished.
+		const swept = await createRoomInstance(env.DB, {
+			ownerAccountId: 91,
+			roomId: 2,
+			photonRoomId: 'swept-id-reuse',
+			maxCapacity: 12,
+		})
+		await env.DB.prepare('DELETE FROM room_instance WHERE id = ?1').bind(swept.roomInstanceId).run()
+		expect(await getRoomInstance(env.DB, swept.roomInstanceId)).toBeNull()
+
+		const next = await createRoomInstance(env.DB, {
+			ownerAccountId: 91,
+			roomId: 2,
+			photonRoomId: 'after-the-sweep',
+			maxCapacity: 12,
+		})
+		expect(next.roomInstanceId).toBeGreaterThan(swept.roomInstanceId)
+
+		await env.DB.prepare('DELETE FROM room_instance WHERE id IN (?1, ?2)')
+			.bind(swept.roomInstanceId, next.roomInstanceId)
+			.run()
 	})
 })

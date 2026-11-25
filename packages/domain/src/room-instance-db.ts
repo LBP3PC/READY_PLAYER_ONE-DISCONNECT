@@ -19,7 +19,17 @@
 
 import { countPlayersInInstance, gameBuild, getPlayerIdsByRoomInstance } from './presence-db'
 
-/** Schema DDL (mirror of migrations/0004_room_instance.sql). */
+/**
+ * Ids start high (above 1_000_000) so an instance id never collides with the
+ * dorm's fixed roomInstanceId of 1 — the client keys room transitions off the id,
+ * so a room instance that returned 1 would look like "still in the dorm".
+ */
+const ID_BASE = 1_000_000
+
+/**
+ * Schema DDL (mirror of migrations/0004_room_instance.sql and
+ * 0039_room_instance_sequence.sql).
+ */
 export const ROOM_INSTANCE_SCHEMA_DDL: string[] = [
 	`CREATE TABLE IF NOT EXISTS room_instance (
 		data TEXT NOT NULL,
@@ -50,6 +60,15 @@ export const ROOM_INSTANCE_SCHEMA_DDL: string[] = [
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_room_instance_id ON room_instance (id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_room_instance_photon_room_id ON room_instance (photon_room_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_room_instance_room_id ON room_instance (room_id)`,
+	// The high-water mark instance ids are handed out from (see createRoomInstance). It
+	// outlives the sessions it counts, which `MAX(id)` does not: the sweep deletes rows, and
+	// a deleted id must never be issued again.
+	`CREATE TABLE IF NOT EXISTS room_instance_sequence (
+		only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+		last_id INTEGER NOT NULL
+	)`,
+	`INSERT OR IGNORE INTO room_instance_sequence (only_row, last_id)
+		SELECT 1, COALESCE((SELECT MAX(id) FROM room_instance), ${ID_BASE})`,
 ]
 
 /** Client-facing RoomInstance JSON (JsonPropertyName keys; JsonIgnore omitted). */
@@ -168,20 +187,13 @@ function toDto(s: StoredRoomInstance): RoomInstanceDto {
 
 const parse = (data: string): StoredRoomInstance => JSON.parse(data) as StoredRoomInstance
 
-/**
- * Ids start high (above 1_000_000) so an instance id never collides with the
- * dorm's fixed roomInstanceId of 1 — the client keys room transitions off the id,
- * so a room instance that returned 1 would look like "still in the dorm".
- */
-const ID_BASE = 1_000_000
-
 /** Insert a new room instance, returning it as a client DTO. */
 export async function createRoomInstance(
 	db: D1Database,
 	input: NewRoomInstance
 ): Promise<RoomInstanceDto> {
 	const stored: StoredRoomInstance = {
-		// Assigned by the INSERT below; a placeholder until it answers.
+		// Assigned just below, from the sequence.
 		roomInstanceId: 0,
 		ownerAccountId: input.ownerAccountId,
 		roomId: input.roomId,
@@ -206,22 +218,33 @@ export async function createRoomInstance(
 		gameVersion: gameBuild(input.gameVersion) ?? '',
 		createdAt: new Date().toISOString(),
 	}
-	// The id is allocated INSIDE the insert, as one statement. Reading `MAX(id) + 1` first
-	// and inserting second let two matchmakes that overlapped read the same number, and the
-	// slower one failed the unique index (`UNIQUE constraint failed: room_instance.id`) —
-	// a 500 on a matchmake. D1 runs one statement at a time, so allocate-and-insert in a
-	// single statement cannot interleave.
-	const row = await db
+	// The id comes from a HIGH-WATER MARK, never from `MAX(id)`: an instance id is handed
+	// out once and never again. `MAX(id) + 1` gives a deleted row's number straight back,
+	// and the sweep deletes exactly the empty, newest instances — so a session recreated
+	// after its own instance was swept inherited the id the client still believed it was in,
+	// and the client keys a room transition off a CHANGING `roomInstanceId`.
+	//
+	// The bump is one statement, so two overlapping matchmakes still get distinct ids: D1
+	// runs one statement at a time, and each `UPDATE … RETURNING` sees the previous write.
+	// A refused insert leaves a gap, which is the price of never repeating a number.
+	// `MAX(id)` rides along so a row inserted out of band (an import, a test seed) can only
+	// push the mark forward.
+	const next = await db
 		.prepare(
-			`INSERT INTO room_instance (data)
-			 SELECT json_set(?1, '$.roomInstanceId',
-			   (SELECT COALESCE(MAX(id), ${ID_BASE}) + 1 FROM room_instance))
-			 RETURNING json_extract(data, '$.roomInstanceId') AS id`
+			`UPDATE room_instance_sequence
+			    SET last_id = MAX(last_id, (SELECT COALESCE(MAX(id), 0) FROM room_instance)) + 1
+			  WHERE only_row = 1
+			  RETURNING last_id`
 		)
+		.first<{ last_id: number }>()
+	if (!next) {
+		throw new Error('room_instance_sequence is missing — run the rooms worker migrations')
+	}
+	stored.roomInstanceId = next.last_id
+	await db
+		.prepare('INSERT INTO room_instance (data) VALUES (?1)')
 		.bind(JSON.stringify(stored))
-		.first<{ id: number }>()
-	if (!row) throw new Error('room_instance insert returned no id')
-	stored.roomInstanceId = row.id
+		.run()
 	return toDto(stored)
 }
 
