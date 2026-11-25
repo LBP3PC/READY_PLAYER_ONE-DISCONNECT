@@ -18,9 +18,6 @@ import type { App, Env } from './context'
 /** Key id the client uses to look up the public half of the signing key. */
 const SIGNATURE_KEY_ID = 'KEY:RSA:p1.rec.net'
 
-/** Static asset served (200) when the requested key is missing from R2. */
-const FALLBACK_ASSET_PATH = '/DefaultProfileImage.jpg'
-
 /** Prefix extensionless keys resolve under in the shared `recflare-cdn` bucket. */
 const CDN_IMAGE_PREFIX = 'image/'
 
@@ -354,8 +351,8 @@ const app = new Hono<App>()
 // openapi.ts). `hide: true` keeps this route out of its own output.
 //
 // Registered BEFORE the `/:key{.+}` catch-all below: that route matches every path and
-// always returns a Response (the DefaultProfileImage.jpg fallback when nothing is
-// stored), so anything declared after it is unreachable. The spec is still complete —
+// always returns a Response (a 404 when nothing is stored), so anything declared after
+// it is unreachable. The spec is still complete —
 // `openAPIRouteHandler` walks `app.routes` at request time, after the catch-all has
 // been registered.
 app.get(
@@ -365,14 +362,14 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'REC BLUE img',
+					title: 'Rec Blue img',
 					version: '1.0.0',
 					description: [
-						'Image hosting for REC BLUE, a private-server reimplementation of the Rec Room',
+						'Image hosting for Rec Blue, a private-server reimplementation of the Rec Room',
 						'backend. Serves every image the client renders — profile photos, room thumbnails,',
 						'club banners and the photo feed — out of R2, with bundled static assets',
-						'(`static/`) taking precedence over the bucket and `DefaultProfileImage.jpg` served',
-						'as the fallback when a key is missing. Keys with an extension come from the',
+						'(`static/`) taking precedence over the bucket, and a missing key answered `404`.',
+						'Keys with an extension come from the',
 						'`recflare-img` bucket; extensionless ones are `storage` uploads and come from the',
 						'shared `recflare-cdn` bucket under its `image/` prefix. Optional center-crop and resize',
 						'run through the Photon WASM codec; `?sig=p1` adds the `Content-Signature` header',
@@ -405,8 +402,8 @@ app.get(
 		description: [
 			'Serves the image stored under `key`, which may contain slashes for nested objects',
 			'(e.g. `Base/Clearcut.jpg`). A bundled static asset always wins over an R2 object of',
-			'the same key; when neither exists the bundled `DefaultProfileImage.jpg` is served',
-			'with a 200 rather than a 404, so the client never renders a broken image.',
+			'the same key; when neither exists the answer is a `404` with no body and no caching,',
+			'so a missing image shows up as missing instead of rendering a default one.',
 			'',
 			'Which bucket the key resolves in depends on its extension. A key with one (always',
 			'the case for an `api` image upload) comes from `recflare-img`. A key WITHOUT one is',
@@ -502,10 +499,11 @@ app.get(
 			},
 		],
 		responses: {
-			200: imageBytes('The image bytes (or the DefaultProfileImage.jpg fallback)'),
+			200: imageBytes('The image bytes'),
 			206: imageBytes('A byte range of the stored image, when the request carried a `Range`'),
 			304: { description: 'If-None-Match matched the stored object etag; no body' },
 			400: { description: 'The key contained `..`; no body' },
+			404: { description: 'No static asset and no object for that key; no body' },
 		},
 	}),
 	async (c) => {
@@ -548,14 +546,12 @@ app.get(
 			...(range ? { range } : {}),
 		})
 
-		// Missing from both static and R2, or not a PNG/JPEG → serve the bundled
-		// DefaultProfileImage.jpg static asset so clients still get a valid image instead
-		// of a 404. Honour `?sig=p1` the same way so the fallback is signed like any other.
-		const serveFallback = async () => {
-			const asset = await c.env.ASSETS.fetch(new URL(FALLBACK_ASSET_PATH, c.req.url))
-			return serveStaticAsset(c.env, asset, transform, signing)
-		}
-		if (!object) return serveFallback()
+		// Missing from both static and R2, or not a PNG/JPEG → 404, with no body. Serving a
+		// default image here hid every missing key behind a 200, so a wrong thumbnail looked
+		// exactly like a loaded one. Not cached either: an image uploaded after the fact has to
+		// appear on the next request rather than behind a cached 404.
+		const serveMissing = () => c.body(null, 404, { 'cache-control': 'no-store' })
+		if (!object) return serveMissing()
 
 		// Only a PNG or JPEG is ever served, judged by the object's stored content-type.
 		// Uploads store the type their bytes name (`sniffImage` in every writer), so the
@@ -565,7 +561,7 @@ app.get(
 		const storedType = servedContentType(object.httpMetadata?.contentType)
 		if (!storedType) {
 			if ('body' in object) await object.body.cancel()
-			return serveFallback()
+			return serveMissing()
 		}
 
 		const headers = new Headers()

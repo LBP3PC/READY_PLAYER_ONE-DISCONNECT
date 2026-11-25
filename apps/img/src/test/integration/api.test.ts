@@ -79,25 +79,29 @@ describe('img endpoints', () => {
 			httpMetadata: { contentType: 'text/html' },
 		})
 
+		// An HTML body is not an image, so it is never served at all: a 404, empty, with the
+		// same no-execute headers as every other answer.
 		const html = await SELF.fetch(`${ORIGIN}/${HTML_KEY}`)
-		expect(html.status).toBe(200)
+		expect(html.status).toBe(404)
+		expect(await html.text()).toBe('')
 		expect(html.headers.get('x-content-type-options')).toBe('nosniff')
 		expect(html.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
 
-		// The stored object, the static asset, the fallback, a resize, and a 304.
-		const paths = [
-			`/${R2_KEY}`,
-			`/${CDN_NAME}`,
-			'/does-not-exist-anywhere.jpg',
-			'/3DCharades.jpg?width=128',
-			'/',
-		]
+		// The stored object, the static asset, a resize, and the status route.
+		const paths = [`/${R2_KEY}`, `/${CDN_NAME}`, '/3DCharades.jpg?width=128', '/']
 		for (const path of paths) {
 			const res = await SELF.fetch(`${ORIGIN}${path}`)
 			expect(res.status, path).toBe(200)
 			expect(res.headers.get('x-content-type-options'), path).toBe('nosniff')
 			expect(res.headers.get('content-security-policy'), path).toBe("default-src 'none'; sandbox")
 		}
+
+		// A missing key is a 404 with no body — and carries the same no-execute headers, so
+		// the absence is reported without opening a hole.
+		const missing = await SELF.fetch(`${ORIGIN}/does-not-exist-anywhere.jpg`)
+		expect(missing.status).toBe(404)
+		expect(missing.headers.get('x-content-type-options')).toBe('nosniff')
+		expect(missing.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
 
 		const etag = (await SELF.fetch(`${ORIGIN}/${R2_KEY}`)).headers.get('etag')
 		const notModified = await SELF.fetch(`${ORIGIN}/${R2_KEY}`, {
@@ -107,12 +111,9 @@ describe('img endpoints', () => {
 		expect(notModified.headers.get('x-content-type-options')).toBe('nosniff')
 	})
 
-	// Only an object stored as PNG or JPEG is ever served. Anything else gets the
-	// fallback, as though the key were missing.
-	it('serves the fallback, not the body, for an object not stored as PNG or JPEG', async () => {
-		const fallback = new Uint8Array(
-			await (await SELF.fetch(`${ORIGIN}/does-not-exist-anywhere.jpg`)).arrayBuffer()
-		)
+	// Only an object stored as PNG or JPEG is ever served. Anything else is refused as
+	// though the key were missing: a 404, never the stored bytes.
+	it('answers 404 for an object not stored as PNG or JPEG, never its body', async () => {
 		const junk = [
 			{ key: 'gate/page.jpg', body: '<html><script>alert(1)</script></html>', type: 'text/html' },
 			{ key: 'gate/octet.jpg', body: IMAGE_BYTES, type: 'application/octet-stream' },
@@ -122,17 +123,15 @@ describe('img endpoints', () => {
 			await env.IMAGES.put(key, body, { httpMetadata: { contentType: type } })
 			for (const query of ['', '?width=128', '?sig=p1']) {
 				const res = await SELF.fetch(`${ORIGIN}/${key}${query}`)
-				expect(res.status, key + query).toBe(200)
-				expect(res.headers.get('content-type'), key + query).toBe('image/jpeg')
-				if (query === '') expect(new Uint8Array(await res.arrayBuffer()), key).toEqual(fallback)
-				else await res.arrayBuffer()
+				expect(res.status, key + query).toBe(404)
+				expect(await res.text(), key + query).toBe('')
 			}
 		}
 
 		// A range into a non-image is refused too, not just the whole-object read.
 		const ranged = await SELF.fetch(`${ORIGIN}/gate/page.jpg`, { headers: { range: 'bytes=6-20' } })
-		expect(ranged.status).toBe(200)
-		expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(fallback)
+		expect(ranged.status).toBe(404)
+		expect(await ranged.text()).toBe('')
 	})
 
 	// The served type is the stored one, normalised — never a parameter riding on it.
@@ -165,8 +164,8 @@ describe('img endpoints', () => {
 	it('every served image carries the 30-day Cache-Control', async () => {
 		const CACHE_CONTROL = `public, max-age=${86400 * 30}, immutable`
 
-		// The stored object, a static asset, and the fallback for a key in neither.
-		for (const path of [`/${R2_KEY}`, `/${CDN_NAME}`, '/does-not-exist-anywhere.jpg']) {
+		// The stored object and a static asset.
+		for (const path of [`/${R2_KEY}`, `/${CDN_NAME}`]) {
 			const res = await SELF.fetch(`${ORIGIN}${path}`)
 			expect(res.status, path).toBe(200)
 			expect(res.headers.get('cache-control'), path).toBe(CACHE_CONTROL)
@@ -188,12 +187,11 @@ describe('img endpoints', () => {
 
 	it('does not look for an extensionless key in the image bucket', async () => {
 		// Same bare name seeded into `recflare-img` instead: extensionless keys only
-		// ever resolve against `recflare-cdn`, so this falls through to the default.
+		// ever resolve against `recflare-cdn`, so this is a 404.
 		await env.IMAGES.put('2028-06-02/only-in-img', IMAGE_BYTES)
 		const res = await SELF.fetch(`${ORIGIN}/2028-06-02/only-in-img`)
-		expect(res.status).toBe(200)
-		const body = new Uint8Array(await res.arrayBuffer())
-		expect(body.length).toBeGreaterThan(IMAGE_BYTES.length)
+		expect(res.status).toBe(404)
+		expect(await res.text()).toBe('')
 	})
 
 	it('resizes an extensionless cdn image', async () => {
@@ -230,7 +228,7 @@ describe('img endpoints', () => {
 	})
 
 	it('serves a nested static asset', async () => {
-		const res = await SELF.fetch(`${ORIGIN}/Base/Clearcut.jpg`)
+		const res = await SELF.fetch(`${ORIGIN}/brand/rec-blue-logo.jpg`)
 		expect(res.status).toBe(200)
 		expect(res.headers.get('content-type')).toMatch(/^image\/jpeg/)
 		const body = new Uint8Array(await res.arrayBuffer())
@@ -305,37 +303,20 @@ describe('img endpoints', () => {
 		expect(new Uint8Array(await signed.arrayBuffer()).byteLength).toBe(real.byteLength)
 	})
 
-	it('serves the DefaultProfileImage.jpg fallback for a missing image', async () => {
+	it('answers 404 for a missing image instead of serving a default one', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/missing.png`)
-		expect(res.status).toBe(200)
-		expect(res.headers.get('content-type')).toMatch(/^image\/jpeg/)
-		const body = new Uint8Array(await res.arrayBuffer())
-		// Real JPEG static asset: SOI marker + non-empty body.
-		expect(body.length).toBeGreaterThan(0)
-		expect(body[0]).toBe(0xff)
-		expect(body[1]).toBe(0xd8)
+		expect(res.status).toBe(404)
+		expect(res.headers.get('content-type')).toBeNull()
+		expect(await res.text()).toBe('')
+		// Not cached: an image uploaded later must appear on the next request.
+		expect(res.headers.get('cache-control')).toBe('no-store')
 	})
 
-	it('signs the DefaultProfileImage.jpg fallback with ?sig=p1', async () => {
+	it('answers 404, unsigned, for a missing image even with ?sig=p1', async () => {
 		const res = await SELF.fetch(`${ORIGIN}/missing.png?sig=p1`)
-		expect(res.status).toBe(200)
-
-		const header = res.headers.get('content-signature')
-		expect(header).toMatch(/^key-id=KEY:RSA:p1\.rec\.net; data=/)
-
-		const signatureB64 = header!.split('data=')[1]
-		const signature = Uint8Array.from(atob(signatureB64), (ch) => ch.charCodeAt(0))
-		const body = new Uint8Array(await res.arrayBuffer())
-
-		const publicKey = await crypto.subtle.importKey(
-			'spki',
-			Uint8Array.from(atob(PUBLIC_SPKI_B64), (ch) => ch.charCodeAt(0)),
-			{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-1' },
-			false,
-			['verify']
-		)
-		const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', publicKey, signature, body)
-		expect(ok).toBe(true)
+		expect(res.status).toBe(404)
+		expect(res.headers.get('content-signature')).toBeNull()
+		expect(await res.text()).toBe('')
 	})
 
 	it('signs the response with ?sig=p1 and the signature verifies', async () => {
@@ -396,12 +377,8 @@ describe('img endpoints', () => {
 		expect(await sigFor(R2_KEY)).not.toBe(await sigFor(CDN_NAME))
 	})
 
-	it('signs the fallback and resized bodies with a placeholder too', async () => {
-		// The fallback (missing key) and the transform path both go through
-		// serveStaticAsset/finalizeImage — the header must survive both.
-		const fallback = await unsignedFetch(`${ORIGIN}/missing.png?sig=p1`)
-		expect(fallback.headers.get('content-signature')).toMatch(/^key-id=KEY:RSA:p1\.rec\.net; /)
-
+	it('signs resized bodies with a placeholder too', async () => {
+		// The transform path goes through finalizeImage — the header must survive it.
 		const resized = await unsignedFetch(`${ORIGIN}/RecCenter.jpg?width=512&sig=p1`)
 		expect(resized.headers.get('content-signature')).toMatch(/^key-id=KEY:RSA:p1\.rec\.net; /)
 		expect(jpegSize(new Uint8Array(await resized.arrayBuffer())).width).toBe(512)
