@@ -574,8 +574,36 @@ async function authedGameVersion(c: Context<App>): Promise<string | null> {
  * debug build, say) must not opt itself in. Add a build here once it's been tried — as
  * the bare date, which is what {@link authedGameVersion} yields; every point release of
  * it (`20250718.01`, `20250718.2`) is the same build.
- */
+ *
+ * A build can also be tried without being added: an account named in
+ * `FEATURED_ROOMS_CANARY_ACCOUNTS` is served whatever build it reports (see
+ * {@link featuredRoomsCanaryAccounts}), so one player can check a build the list holds back
+ * before everyone on it is exposed to it. */
 const FEATURED_ROOMS_VERSIONS: ReadonlySet<string> = new Set(['20250718'])
+
+/**
+ * The accounts allowed to read the group on a build the allow-list above does NOT name —
+ * `FEATURED_ROOMS_CANARY_ACCOUNTS`, comma-separated, unset by default.
+ *
+ * Those builds are withheld because of what the payload did to ONE build once, not because
+ * anyone checked which builds are safe; the allow-list is one observation wide. This is how
+ * it grows without putting every player on a build at risk: one account, whatever build it
+ * runs, and the tester’s own room listings are the thing to watch. Everyone else keeps the
+ * exact answer they got before — the 404 of a parked route.
+ *
+ * Ids are ignored when unparseable, so a typo can only ever withhold the group from the
+ * account it was meant to open it for; it can never widen the gate for anyone else.
+ */
+function featuredRoomsCanaryAccounts(env: Env): ReadonlySet<number> {
+	const raw = env.FEATURED_ROOMS_CANARY_ACCOUNTS
+	if (typeof raw !== 'string' && typeof raw !== 'number') return new Set()
+	return new Set(
+		String(raw)
+			.split(',')
+			.map((part) => Number.parseInt(part.trim(), 10))
+			.filter((id) => Number.isInteger(id) && id > 0)
+	)
+}
 
 /**
  * How many rooms the caller may create: `MAX_ROOMS_PER_ACCOUNT`, or for a Plus subscriber
@@ -1985,7 +2013,9 @@ const app = new Hono<App>()
 				'',
 				'Restricted by CLIENT BUILD. Serving this to the 2023 client breaks its other room',
 				'listings (NREs, apparently from the featured-room load corrupting its room cache), so',
-				'only the builds known to render it — `20250718` today — get the group; anything',
+				'only the builds known to render it — `20250718` today — get the group, unless the',
+				'caller’s account is named in `FEATURED_ROOMS_CANARY_ACCOUNTS`, which is how a build',
+				'gets tried before it is added; anything',
 				'else gets a 404, the same answer it got while the route was parked. The build is read',
 				'from the token’s `rn.ver` claim, which is why this needs a token at all: nothing in',
 				'the group itself is per-player.',
@@ -2002,10 +2032,15 @@ const app = new Hono<App>()
 			if (accountId === null) return unauthorized(c)
 
 			const version = await authedGameVersion(c)
-			if (version === null || !FEATURED_ROOMS_VERSIONS.has(version)) {
+			const supported = version !== null && FEATURED_ROOMS_VERSIONS.has(version)
+			const canary = featuredRoomsCanaryAccounts(c.env).has(accountId)
+			if (!supported && !canary) {
 				logger.info('featured rooms withheld: unsupported client build', { accountId, version })
 				return c.notFound()
 			}
+			// An unlisted build served to one named account: the line to watch while that build
+			// is tried, and how the allow-list grows on evidence instead of a guess.
+			if (!supported) logger.info('featured rooms served to a canary account', { accountId, version })
 
 			return c.json(await getFeaturedRooms(c.env.DB))
 		}

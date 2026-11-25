@@ -871,6 +871,50 @@ describe('rooms endpoints', () => {
 		// And no token at all is a 401, not a 404: the build is read off the token.
 		expect((await SELF.fetch(`${ORIGIN}/featuredrooms/current`)).status).toBe(401)
 	})
+
+	it(
+		'GET /featuredrooms/current serves a canary account on a build the allow-list holds back',
+		async () => {
+			// The 2023 build is withheld because of what this payload did to its other room
+			// listings once, not because anyone checked it. The canary makes that check possible
+			// for ONE account, with nobody else on that build exposed.
+			const original = env.FEATURED_ROOMS_CANARY_ACCOUNTS
+			env.FEATURED_ROOMS_CANARY_ACCOUNTS = '4'
+			try {
+				const res = await SELF.fetch(`${ORIGIN}/featuredrooms/current`, {
+					headers: await bearer('4', undefined, '20230414'),
+				})
+				expect(res.status).toBe(200)
+				// The real group, not an empty shell: that is what the client has to render.
+				const body = (await res.json()) as { Rooms: Array<{ RoomId: number }> }
+				expect(body.Rooms.length).toBeGreaterThan(0)
+
+				// Everyone else on the same build keeps the parked route’s 404 — the canary
+				// opens the gate for the account it names and for nothing else.
+				const other = await SELF.fetch(`${ORIGIN}/featuredrooms/current`, {
+					headers: await bearer('5', undefined, '20230414'),
+				})
+				expect(other.status).toBe(404)
+			} finally {
+				env.FEATURED_ROOMS_CANARY_ACCOUNTS = original
+			}
+		}
+	)
+
+	it('a canary list that parses to nothing keeps the gate shut', async () => {
+		// A typo must never widen the gate: ids that are not positive integers are dropped,
+		// so the caller falls back to the allow-list answer.
+		const original = env.FEATURED_ROOMS_CANARY_ACCOUNTS
+		env.FEATURED_ROOMS_CANARY_ACCOUNTS = ' , abc, -3, 0 '
+		try {
+			const res = await SELF.fetch(`${ORIGIN}/featuredrooms/current`, {
+				headers: await bearer('4', undefined, '20230414'),
+			})
+			expect(res.status).toBe(404)
+		} finally {
+			env.FEATURED_ROOMS_CANARY_ACCOUNTS = original
+		}
+	})
 })
 
 it('GET /rooms/search matches every term, pages in creation order, and finds non-ASCII names', async () => {

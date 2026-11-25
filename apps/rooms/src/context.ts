@@ -33,6 +33,12 @@ export type Env = SharedHonoEnv & {
 	// The same cap for a Rec Room Plus subscriber (token `rn.plus`). Unset falls back to
 	// DEFAULT_MAX_ROOMS_PER_ACCOUNT_PLUS (100); 0 lifts it for subscribers. Read via `intVar`.
 	MAX_ROOMS_PER_ACCOUNT_PLUS?: string | number
+	// Account ids that may read the featured-room group whatever client build they report
+	// (comma-separated; unset means nobody). The canary for a build that is not on
+	// FEATURED_ROOMS_VERSIONS yet: serving this payload to the 2023 client broke its OTHER
+	// room listings the one time it was tried, so a single account tries it first. See
+	// featuredRoomsCanaryAccounts in rooms.app.ts.
+	FEATURED_ROOMS_CANARY_ACCOUNTS?: string
 }
 
 /** Variables can be extended */
