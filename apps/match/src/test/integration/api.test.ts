@@ -1728,7 +1728,8 @@ describe('auth-gated endpoints', () => {
 	})
 
 	/** A presence row naming an instance the cron sweep has already deleted. */
-	const seedSweptPresence = async (id: number, photonRoomId: string) => {
+	/** Seeds the ghost, and answers its instance id so a test can prove it is not reused. */
+	const seedSweptPresence = async (id: number, photonRoomId: string): Promise<number> => {
 		const gone = await createRoomInstance(env.DB, {
 			ownerAccountId: id,
 			roomId: 2,
@@ -1750,12 +1751,13 @@ describe('auth-gated endpoints', () => {
 		})
 		await env.DB.prepare('DELETE FROM room_instance WHERE id = ?1').bind(gone.roomInstanceId).run()
 		expect(await getRoomInstance(env.DB, gone.roomInstanceId)).toBeNull()
+		return gone.roomInstanceId
 	}
 
 	test('GET /player/connection-info mints a fresh session when the presence names a swept instance', async () => {
 		// The instance the presence names is gone. Serving its `photonRoomId` handed the
 		// client a room nobody hosts — Code 8700.
-		await seedSweptPresence(8302, 'swept-connection-session')
+		const ghost = await seedSweptPresence(8302, 'swept-connection-session')
 
 		const res = await exports.default.fetch(`${ORIGIN}/player/connection-info`, {
 			headers: await bearer('8302'),
@@ -1763,18 +1765,20 @@ describe('auth-gated endpoints', () => {
 		expect(res.status).toBe(200)
 		const body = (await res.json()) as { value: { photonRoomId: string } }
 		expect(body.value.photonRoomId).not.toBe('swept-connection-session')
-		// The coordinates belong to a session that exists, in the room the player was in.
+		// The coordinates belong to a session that exists, in the room the player was in —
+		// and to a NEW session: its id is the ghost’s id plus something, never the ghost’s.
 		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8302)
 		const live = await getRoomInstance(env.DB, now?.roomInstance?.roomInstanceId ?? 0)
 		expect(live).not.toBeNull()
 		expect(live?.roomId).toBe(2)
 		expect(live?.photonRoomId).toBe(body.value.photonRoomId)
+		expect(live?.roomInstanceId).not.toBe(ghost)
 	})
 
 	test('POST /player/heartbeat repairs a presence naming a swept instance', async () => {
 		// The 2023 client connects from its heartbeat payload, so an echoed ghost reaches it
 		// as dead coordinates just the same.
-		await seedSweptPresence(8303, 'swept-heartbeat-session')
+		const ghost = await seedSweptPresence(8303, 'swept-heartbeat-session')
 
 		const res = await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
 			method: 'POST',
@@ -1788,6 +1792,7 @@ describe('auth-gated endpoints', () => {
 		const live = await getRoomInstance(env.DB, body.roomInstance.roomInstanceId)
 		expect(live).not.toBeNull()
 		expect(live?.photonRoomId).toBe(body.roomInstance.photonRoomId)
+		expect(body.roomInstance.roomInstanceId).not.toBe(ghost)
 	})
 
 	test('GET /player?id=self carries the caller’s Photon connection info', async () => {
@@ -2494,11 +2499,12 @@ describe('auth-gated endpoints', () => {
 			roomInstance: { roomId: number; roomInstanceId: number }
 		}
 		expect(body.errorCode).toBe(0)
-		// A NEW instance, in the room the player was standing in — never the ghost session.
-		// (The id itself may be recycled: createRoomInstance allocates MAX(id) + 1, so deleting
-		// the newest row hands its number to the next one. The Photon room is what identifies
-		// a session, and it must be a different one.)
+		// A NEW instance, in the room the player was standing in — never the ghost session,
+		// and never the ghost’s ID either: instance ids come from a high-water mark, so the
+		// number of a deleted row is never handed out again (the client keys a room
+		// transition off a changing `roomInstanceId`).
 		expect(body.roomInstance.roomId).toBe(2)
+		expect(body.roomInstance.roomInstanceId).not.toBe(gone.roomInstanceId)
 		const minted = await getRoomInstance(env.DB, body.roomInstance.roomInstanceId)
 		expect(minted).not.toBeNull()
 		expect(minted?.photonRoomId).not.toBe('swept-session')
