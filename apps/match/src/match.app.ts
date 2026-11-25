@@ -496,6 +496,49 @@ async function playerConnectionInfo(
 }
 
 /**
+ * The room instance presence names, once it is known to still exist.
+ *
+ * A presence row can outlive the instance it names: the cron sweep deletes empty instances
+ * while the row itself lives on under its own TTL, rewritten by every heartbeat. Serving
+ * that id points the caller at a Photon room nobody hosts — the alternating `Code 8700` /
+ * `Instance: -1` — so the repair `/matchmake/none` and `/player/login` already do is shared
+ * here: a fresh session in the SAME room, or the caller’s dorm when the room can no longer
+ * take them (gone, refused, or saved at a build their client can’t load). `enterRoom`
+ * re-commits presence, so the ghost id is retired by the same call.
+ *
+ * Returns the instance to serve: the caller’s own when it still exists, the repaired one
+ * when it did not, and null when the caller has no presence at all.
+ */
+async function instanceOrFreshSession(
+	c: Context<App>,
+	id: number,
+	current: RoomInstance | null | undefined
+): Promise<RoomInstance | null> {
+	if (!current) return null
+	// Synthetic instance ids are ANSWERS, not rows: -2 is the Orientation presence the
+	// `auth` worker seeds a brand-new player with, and there is nothing in `room_instance`
+	// to look up for it. Real ids are positive (`room_instance` is AUTOINCREMENT from 1),
+	// so only those are worth a lookup — exactly the ids the sweep can delete.
+	if (!(current.roomInstanceId > 0)) return current
+	if ((await getStoredRoomInstance(c.env.DB, current.roomInstanceId)) !== null) return current
+	logger.warn('presence named a room instance that no longer exists; creating a fresh one', {
+		accountId: id,
+		roomInstanceId: current.roomInstanceId,
+		roomId: current.roomId,
+		subRoomId: current.subRoomId,
+	})
+	// Gated like a room matchmake: a recreated session of an unpublished room stays
+	// PRIVATE (and shared, as that room's sessions are), and a room the caller may not
+	// enter is refused rather than opened to them.
+	const revived = (
+		await resolveRoomInstance(c, String(current.roomId), false, id, current.subRoomId, true)
+	).instance
+	const next = revived ?? (await playerDormInstance(c, id))
+	await enterRoom(c, id, next)
+	return next
+}
+
+/**
  * Resolve the account id from a Bearer token, mirroring the repeated
  * auth-header check. Returns `null` when the header is missing,
  * the token is invalid, or the `sub` claim isn't an integer.
@@ -1398,8 +1441,20 @@ function instanceFieldsFromRoom(room: Room, subRoomId?: number) {
 	// Room instance names are prefixed with `^` so the client resolves the instance
 	// (without it the new scene won't load). Personal dorms are the exception: they
 	// carry the owner prefix `@<user>'s Dorm` and must NOT also get a `^`.
+	//
+	// A dorm PROVISIONED before that naming carried the bare account name, so it would be
+	// stamped `^<name>` — and the client refuses a dorm instance named that way when the
+	// owner comes back to it from another room: "Failed to load room! Unknown error
+	// loading room (Code 8700)". They get the `@<name>'s Dorm` form instead, whatever the
+	// stored name is, so only a real room can ever be `^`-prefixed.
+	const isDorm = room.IsDorm === true
 	const rawName = str(room.Name, 'Room')
-	const name = rawName.startsWith('^') || rawName.startsWith('@') ? rawName : `^${rawName}`
+	const name =
+		rawName.startsWith('^') || rawName.startsWith('@')
+			? rawName
+			: isDorm
+				? `@${rawName}'s Dorm`
+				: `^${rawName}`
 	return {
 		roomId: num(room.RoomId, 1),
 		subRoomId: num(sub?.SubRoomId, 1),
@@ -1560,7 +1615,8 @@ async function batchPlayers(c: Context<App>) {
 				playerPayload(
 					playerId,
 					presences.get(playerId),
-					undefined,
+					// An offline player has no stored build: report the VIEWER's, not GAME_VERSION.
+					readerVersion,
 					playerId === callerId ? connection : null,
 					readerVersion
 				)
@@ -2322,9 +2378,20 @@ const app = new Hono<App>()
 				// room (type Public) keeps its presence exactly as it was — the player may still be
 				// standing in it, and login only records the lock there.
 				const stored = await getStoredRoomInstance(c.env.DB, previousId)
-				const room = stored ? await getRoomById(c.env.DB, stored.roomId) : null
+				// The sweep can delete an empty instance while the presence row naming it lives on,
+				// so `stored` may be null here. Left alone, load-in joins that vanished Photon room —
+				// the same alternating Code 8700. Treated as "no room": the session starts on a fresh
+				// dorm session instead.
+				if (stored === null) {
+					logger.warn(
+						'presence named a room instance that no longer exists; launching on a fresh dorm session',
+						{ accountId: id, roomInstanceId: previousId }
+					)
+					await enterRoom(c, id, await playerDormInstance(c, id))
+					return c.json({ errorCode: 0 })
+				}
+				const room = await getRoomById(c.env.DB, stored.roomId)
 				if (
-					stored !== null &&
 					stored.ownerAccountId === id &&
 					stored.isPrivate &&
 					(stored.roomInstanceType === RoomInstanceType.Dormroom || room?.IsDorm === true)
@@ -2555,6 +2622,10 @@ const app = new Hono<App>()
 				'`LoginLock` is verified against the one recorded at login: a heartbeat carrying a',
 				'different lock is a superseded session and gets an empty body. With no stored',
 				'presence the player isn’t in a room yet (roomInstance null, isOnline false).',
+				'The one other write: a presence naming an instance that no longer exists is repaired',
+				'onto a fresh session in the same room (their dorm when the room can no longer take them),',
+				'rather than echoed back as dead Photon',
+				'coordinates — the same repair the load-in paths do.',
 			].join(' '),
 			security: AUTHED,
 			requestBody: form(LoginLockRequest, 'The session LoginLock GUID (verified, not stored)'),
@@ -2599,6 +2670,13 @@ const app = new Hono<App>()
 						playerPayload(id, presence, version, await playerConnectionInfo(c, id, presence))
 					)
 				}
+
+				// The heartbeat is where the 2023 client picks up its Photon coordinates — that
+				// build never calls /player/connection-info before loading the dorm — so a presence
+				// naming a swept instance is repaired here too, rather than echoed back as a room
+				// nobody hosts. `enterRoom` re-commits the stored row; only this copy lags behind.
+				const live = await instanceOrFreshSession(c, id, presence.roomInstance)
+				if (live !== null) presence.roomInstance = live
 
 				// Adopt the token's build when it differs from what the row holds, so the
 				// version friends see follows the player onto their new build rather than
@@ -3633,7 +3711,16 @@ const app = new Hono<App>()
 			// this far so the client can finish loading in and draw the block screen; answering
 			// the instance a stale presence row names would walk them back into a public room.
 			const presence = c.get('bannedToDorm') ? null : await getPresence<RoomInstance>(c.env.DB, id)
-			const current = presence?.roomInstance ?? (await playerDormInstance(c, id))
+			let current = presence?.roomInstance ?? null
+			// A presence row can outlive the instance it names: the cron sweep deletes empty
+			// instances, while the row itself lives on under its own TTL (the heartbeat keeps
+			// rewriting it). Answering that id hands the client a Photon room nobody hosts, which
+			// is the alternating `Code 8700` / `Instance: -1` seen on a return to the dorm. The
+			// repair recreates a session in the SAME room, so the caller stays where they were.
+			current = await instanceOrFreshSession(c, id, current)
+			// No presence at all, or the room itself is gone too: the dorm is the one room every
+			// account has.
+			if (current === null) current = await playerDormInstance(c, id)
 			await enterRoom(c, id, current)
 			return matchmakeResult(c, 0, current)
 		}
@@ -3708,7 +3795,11 @@ const app = new Hono<App>()
 				'The realtime (Photon) credentials the caller should connect with, in a',
 				'`{ success, value, error }` envelope: a freshly minted `photonAuthToken`, the',
 				'Photon application ids, and the `photonRoomId` of the instance the caller is in',
-				'(from their presence, falling back to the `roomInstanceId` query param). The voice',
+				'(from their presence, falling back to the `roomInstanceId` query param). An',
+				'instance that presence names but that no longer exists — the sweep deletes empty',
+				'instances while the row itself lives on under its own TTL — is repaired before this',
+				'answers: a fresh session in the same room (their dorm when the room can no longer take',
+				'them), never a Photon room nobody hosts. The voice',
 				'fields name the Tachyon server that instance was assigned — one entry out of the',
 				'`TACHYON_HOST_PORT` pool, chosen by instance id so every player in a session is',
 				'handed the same one, with a generated `voiceServerId` (`tachyon-1`, `tachyon-2`,',
@@ -3748,8 +3839,11 @@ const app = new Hono<App>()
 			// with the Photon room because the Tachyon server is derived from it — resolving
 			// one without the other would hand a joiner the right Photon room on a different
 			// game server than the rest of their session.
-			let roomInstanceId = presence?.roomInstance?.roomInstanceId ?? 0
-			let photonRoomId = presence?.roomInstance?.photonRoomId ?? ''
+			// The presence may name an instance the sweep has since deleted (see
+			// instanceOrFreshSession): repair it before serving its Photon room.
+			const current = await instanceOrFreshSession(c, id, presence?.roomInstance)
+			let roomInstanceId = current?.roomInstanceId ?? 0
+			let photonRoomId = current?.photonRoomId ?? ''
 			if (!photonRoomId) {
 				const requested = Number.parseInt(c.req.query('roomInstanceId') ?? '', 10)
 				if (!Number.isNaN(requested)) {
@@ -3817,7 +3911,7 @@ const app = new Hono<App>()
 			description: [
 				'The regions the client pings to measure latency, reporting the results back through',
 				'`PUT /player/photonregionpings`. Rec Room’s own probe endpoints, served verbatim —',
-				'recflare runs none of its own, and the resulting ranking is unused anyway: every',
+				'Rec Blue runs none of its own, and the resulting ranking is unused anyway: every',
 				'session is pinned to the one region `/player/connection-info` hands out.',
 			].join(' '),
 			responses: { 200: json(QosRegion.array(), 'The regions to probe, as `host:port`') },
@@ -4293,10 +4387,10 @@ app.get(
 		openAPIRouteHandler(app, {
 			documentation: {
 				info: {
-					title: 'REC BLUE match',
+					title: 'Rec Blue match',
 					version: '1.0.0',
 					description: [
-						'Matchmaking and presence for REC BLUE, a private-server reimplementation of the Rec',
+						'Matchmaking and presence for Rec Blue, a private-server reimplementation of the Rec',
 						'Room backend. Rooms and room instances are D1-backed (matchmaking finds or creates a',
 						'`room_instance` per session); presence — the instance each player is currently in —',
 						'lives in the shared `presence` table and expires on a TTL. A cron sweep clears',

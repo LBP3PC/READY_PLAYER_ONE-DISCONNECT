@@ -1727,6 +1727,69 @@ describe('auth-gated endpoints', () => {
 		})
 	})
 
+	/** A presence row naming an instance the cron sweep has already deleted. */
+	const seedSweptPresence = async (id: number, photonRoomId: string) => {
+		const gone = await createRoomInstance(env.DB, {
+			ownerAccountId: id,
+			roomId: 2,
+			photonRoomId,
+			maxCapacity: 12,
+		})
+		await setPresence(env.DB, {
+			accountId: id,
+			roomInstance: {
+				roomInstanceId: gone.roomInstanceId,
+				roomId: 2,
+				subRoomId: gone.subRoomId,
+			},
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+		await env.DB.prepare('DELETE FROM room_instance WHERE id = ?1').bind(gone.roomInstanceId).run()
+		expect(await getRoomInstance(env.DB, gone.roomInstanceId)).toBeNull()
+	}
+
+	test('GET /player/connection-info mints a fresh session when the presence names a swept instance', async () => {
+		// The instance the presence names is gone. Serving its `photonRoomId` handed the
+		// client a room nobody hosts — Code 8700.
+		await seedSweptPresence(8302, 'swept-connection-session')
+
+		const res = await exports.default.fetch(`${ORIGIN}/player/connection-info`, {
+			headers: await bearer('8302'),
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as { value: { photonRoomId: string } }
+		expect(body.value.photonRoomId).not.toBe('swept-connection-session')
+		// The coordinates belong to a session that exists, in the room the player was in.
+		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8302)
+		const live = await getRoomInstance(env.DB, now?.roomInstance?.roomInstanceId ?? 0)
+		expect(live).not.toBeNull()
+		expect(live?.roomId).toBe(2)
+		expect(live?.photonRoomId).toBe(body.value.photonRoomId)
+	})
+
+	test('POST /player/heartbeat repairs a presence naming a swept instance', async () => {
+		// The 2023 client connects from its heartbeat payload, so an echoed ghost reaches it
+		// as dead coordinates just the same.
+		await seedSweptPresence(8303, 'swept-heartbeat-session')
+
+		const res = await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
+			method: 'POST',
+			headers: await bearer('8303'),
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as {
+			roomInstance: { roomInstanceId: number; photonRoomId: string }
+		}
+		expect(body.roomInstance.photonRoomId).not.toBe('swept-heartbeat-session')
+		const live = await getRoomInstance(env.DB, body.roomInstance.roomInstanceId)
+		expect(live).not.toBeNull()
+		expect(live?.photonRoomId).toBe(body.roomInstance.photonRoomId)
+	})
+
 	test('GET /player?id=self carries the caller’s Photon connection info', async () => {
 		// A build after EXPERIMENT_LIST_MAX_BUILD, so `experiments` is the flags map this
 		// test reads below (a 2023 build gets a LIST instead — see the experiment-format
@@ -2395,6 +2458,55 @@ describe('auth-gated endpoints', () => {
 		})
 	})
 
+	test('POST /matchmake/none mints a fresh session when the presence names a swept instance', async () => {
+		// The cron sweep deletes empty instances while the presence row naming one lives on
+		// under its own TTL. Answering that id handed the client a Photon room nobody hosts —
+		// the alternating Code 8700 / `Instance: -1` on a return to the dorm.
+		const gone = await createRoomInstance(env.DB, {
+			ownerAccountId: 8301,
+			roomId: 2,
+			photonRoomId: 'swept-session',
+			maxCapacity: 12,
+		})
+		await setPresence(env.DB, {
+			accountId: 8301,
+			roomInstance: {
+				roomInstanceId: gone.roomInstanceId,
+				roomId: 2,
+				subRoomId: gone.subRoomId,
+			},
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+		await env.DB.prepare('DELETE FROM room_instance WHERE id = ?1').bind(gone.roomInstanceId).run()
+		expect(await getRoomInstance(env.DB, gone.roomInstanceId)).toBeNull()
+
+		const res = await exports.default.fetch(`${ORIGIN}/matchmake/none`, {
+			method: 'POST',
+			headers: await bearer('8301'),
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as {
+			errorCode: number
+			roomInstance: { roomId: number; roomInstanceId: number }
+		}
+		expect(body.errorCode).toBe(0)
+		// A NEW instance, in the room the player was standing in — never the ghost session.
+		// (The id itself may be recycled: createRoomInstance allocates MAX(id) + 1, so deleting
+		// the newest row hands its number to the next one. The Photon room is what identifies
+		// a session, and it must be a different one.)
+		expect(body.roomInstance.roomId).toBe(2)
+		const minted = await getRoomInstance(env.DB, body.roomInstance.roomInstanceId)
+		expect(minted).not.toBeNull()
+		expect(minted?.photonRoomId).not.toBe('swept-session')
+		// And presence now names the live one, so the next call is stable.
+		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8301)
+		expect(now?.roomInstance?.roomInstanceId).toBe(body.roomInstance.roomInstanceId)
+	})
+
 	test('each player’s dorm gets a distinct global subroom id', async () => {
 		// Dorms used to copy the template subroom verbatim, so every dorm carried SubRoomId 1.
 		// With subrooms minted from the global sequence, each dorm gets its own unique id.
@@ -2727,6 +2839,41 @@ describe('auth-gated endpoints', () => {
 		expect(relaunched?.loginLock).toBe('second-launch')
 	})
 
+	test('POST /player/login launches on a fresh dorm session when the presence names a swept instance', async () => {
+		const gone = await createRoomInstance(env.DB, {
+			ownerAccountId: 8302,
+			roomId: 2,
+			photonRoomId: 'swept-login-session',
+			maxCapacity: 12,
+		})
+		await setPresence(env.DB, {
+			accountId: 8302,
+			roomInstance: {
+				roomInstanceId: gone.roomInstanceId,
+				roomId: 2,
+				subRoomId: gone.subRoomId,
+			},
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: GAME_VERSION,
+		})
+		await env.DB.prepare('DELETE FROM room_instance WHERE id = ?1').bind(gone.roomInstanceId).run()
+
+		await exports.default.fetch(`${ORIGIN}/player/login`, {
+			method: 'POST',
+			headers: { ...(await bearer('8302')), 'Content-Type': 'application/x-www-form-urlencoded' },
+			body: 'LoginLock=swept-lock',
+		})
+		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8302)
+		// Never the vanished session: load-in would join a Photon room nobody hosts. The new
+		// row exists, and it is a different Photon room (the id may be recycled — see above).
+		const minted = await getRoomInstance(env.DB, now!.roomInstance!.roomInstanceId)
+		expect(minted).not.toBeNull()
+		expect(minted?.photonRoomId).not.toBe('swept-login-session')
+	})
+
 	test('POST /player/login leaves a real room the player is standing in untouched', async () => {
 		const live = await createRoomInstance(env.DB, {
 			ownerAccountId: 8208,
@@ -2861,6 +3008,19 @@ describe('auth-gated endpoints', () => {
 	const seedPresence = (id: number, expiresAt: number) =>
 		seedPresenceInInstance(id, UNRELATED_INSTANCE_ID, expiresAt)
 
+	// The same row, naming an instance that EXISTS. The heartbeat now checks the instance
+	// a presence names (a swept one is repaired onto a fresh session), so a test about an
+	// unchanged beat has to seed a presence that is not already a ghost.
+	const seedPresenceInRealInstance = async (id: number, expiresAt: number) => {
+		const instance = await createRoomInstance(env.DB, {
+			ownerAccountId: id,
+			roomId: 1,
+			photonRoomId: `beat-session-${id}`,
+			maxCapacity: 12,
+		})
+		return seedPresenceInInstance(id, instance.roomInstanceId, expiresAt)
+	}
+
 	const storedExpiresAt = async (id: number): Promise<number> => {
 		const row = await env.DB.prepare('SELECT data FROM presence WHERE account_id = ?1')
 			.bind(id)
@@ -2881,7 +3041,7 @@ describe('auth-gated endpoints', () => {
 	test('heartbeat refreshes presence when its TTL is close to lapsing', async () => {
 		// TTL about to lapse (well inside the refresh window).
 		const nearExpiry = nowSeconds() + 10
-		await seedPresence(700, nearExpiry)
+		await seedPresenceInRealInstance(700, nearExpiry)
 		await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
 			method: 'POST',
 			headers: await bearer('700'),
@@ -2894,7 +3054,7 @@ describe('auth-gated endpoints', () => {
 		// A distinctive, far-future expiry (outside the refresh window) survives
 		// untouched — proving the unchanged heartbeat did not re-write the row.
 		const healthyExpiry = nowSeconds() + 800
-		await seedPresence(701, healthyExpiry)
+		await seedPresenceInRealInstance(701, healthyExpiry)
 		await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
 			method: 'POST',
 			headers: await bearer('701'),
@@ -3175,6 +3335,38 @@ describe('auth-gated endpoints', () => {
 		// Presence is preserved: the heartbeat replays their personal dorm. Account 9
 		// has no seeded username, so the name falls back to `@Player9's Dorm`.
 		expect(hb.roomInstance?.name).toBe("@Player9's Dorm")
+	})
+
+	test('a dorm provisioned with a bare name is named `@<name>’s Dorm`, never `^`', async () => {
+		// Dorms minted before the `@<username>’s Dorm` naming kept the bare account name, and
+		// a `^`-prefixed instance name is a REAL room’s marker: the 2023 client refused the
+		// dorm when its owner came back to it from another room — "Failed to load room!
+		// Unknown error loading room (Code 8700)".
+		await env.DB.prepare('INSERT INTO room (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					RoomId: 98_100,
+					Name: 'LegacyDorm',
+					IsDorm: true,
+					Accessibility: 2,
+					CreatorAccountId: 88,
+					SubRooms: [
+						{
+							SubRoomId: 964,
+							UnitySceneId: '76d98498-60a1-430c-ab76-b54a29b7a163',
+							MaxPlayers: 4,
+						},
+					],
+				})
+			)
+			.run()
+
+		const headers = await bearer('88')
+		const res = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, { method: 'POST', headers })
+		).json()) as { roomInstance: { name: string; roomId: number } | null }
+		expect(res.roomInstance?.roomId).toBe(98_100)
+		expect(res.roomInstance?.name).toBe("@LegacyDorm's Dorm")
 	})
 
 	test('player/logout clears presence and frees the instance the player was in', async () => {
