@@ -7,6 +7,8 @@ import { PlatformType } from '@repo/domain/src/enums'
 import { KickReportCategory } from '../../../notify/src/notification-payloads'
 import { accountIdForUsername, call, isAdmin, useAction, usernamesFor, where } from './api'
 
+import type { AnticheatDetection } from '@repo/domain/src/anticheat-db'
+import type { AnticheatReview } from '@repo/domain/src/anticheat-review-db'
 import type { ReactNode } from 'react'
 import type { ReportKind } from '../../../api/src/reports-db'
 import type { PublicAccount } from './api'
@@ -30,7 +32,7 @@ import type { PublicAccount } from './api'
  */
 
 /** What the panel is showing. The player history is a drill-down from any of them. */
-type Tab = 'queue' | 'search' | 'bans' | 'new'
+type Tab = 'queue' | 'search' | 'bans' | 'anticheat' | 'new'
 
 const TABS: Array<{ id: Tab; label: string }> = [
 	// Queue first: "who is a problem right now" is the question someone opens this page
@@ -38,6 +40,7 @@ const TABS: Array<{ id: Tab; label: string }> = [
 	{ id: 'queue', label: 'Report queue' },
 	{ id: 'search', label: 'Search reports' },
 	{ id: 'bans', label: 'Standing bans' },
+	{ id: 'anticheat', label: 'Anti-cheat journal' },
 	{ id: 'new', label: 'File a report' },
 ]
 
@@ -705,6 +708,8 @@ export function ModerationPage({
 							/>
 						) : view.tab === 'bans' ? (
 							<StandingBans revision={revision} onOpenPlayer={openPlayer} onChanged={changed} />
+						) : view.tab === 'anticheat' ? (
+							<AnticheatJournal onOpenPlayer={openPlayer} />
 						) : (
 							// Filing a report navigates straight to the ban dialog for it — filing one
 							// is almost always the first half of banning somebody, and the new report's
@@ -1612,6 +1617,165 @@ function StandingBans({
 				</div>
 			)}
 		</section>
+	)
+}
+
+/**
+ * A severity as a badge. Only `critical` is painted red: a journal entry is not an
+ * accusation, and a table where everything shouts is a table nobody scans.
+ */
+function Severity({ value }: { value: string }) {
+	return <span className={value === 'critical' ? 'badge mod-banned' : 'badge'}>{value}</span>
+}
+
+/**
+ * A detection's evidence, folded away — it is JSON from whichever detector sent it, so it
+ * answers a question about one row rather than being read across a table.
+ */
+function Evidence({ details }: { details: unknown }) {
+	if (details === null || details === undefined) return <span className="muted">—</span>
+	return (
+		<details>
+			<summary className="linkish">Evidence</summary>
+			<pre className="mod-plain-details">{JSON.stringify(details, null, 2)}</pre>
+		</details>
+	)
+}
+
+/**
+ * The anti-cheat journal: every detection `notify` recorded, newest first, and the cases
+ * its automatic policy would not settle on its own.
+ *
+ * Read-only, deliberately: nothing here warns, kicks or bans anybody. In observation mode
+ * a detection is a log line, and what a case DESERVES is decided on the player's own page,
+ * where the decision is recorded and the ban's blast radius is shown first.
+ *
+ * The rows come from `notify`'s own `/internal/*` reads — the same surface the broadcast
+ * and coach-message controls in App.tsx already use. Those routes are gated on the staff
+ * token and one exists per question the panel asks, so `www` serves none of it.
+ */
+function AnticheatJournal({ onOpenPlayer }: { onOpenPlayer: (id: number) => void }) {
+	const notify = where().notify
+	// Open cases are the whole queue: settling one has no button here, so a status filter
+	// would only ever offer a list that cannot fill.
+	const { data: caseData, error: caseError } = useStaffData<{ reviews: AnticheatReview[] }>(
+		`${notify}/internal/anticheat/reviews`
+	)
+	const { data: journalData, error: journalError } = useStaffData<{
+		detections: AnticheatDetection[]
+	}>(`${notify}/internal/anticheat/detections?limit=50`)
+	const cases = caseData?.reviews ?? []
+	const detections = journalData?.detections ?? []
+	const names = useNames([...cases.map((c) => c.playerId), ...detections.map((d) => d.playerId)])
+
+	return (
+		<>
+			<section className="card">
+				<h2>Review queue</h2>
+				<p className="muted">
+					Detections the automatic policy would not settle on its own, most urgent first. A
+					case is a question for a person, not an action.
+				</p>
+				{caseError && <p className="error">{caseError}</p>}
+				{caseData === null ? (
+					!caseError && <p className="muted">Loading…</p>
+				) : cases.length === 0 ? (
+					<p className="muted">Nothing waiting for review.</p>
+				) : (
+					<div className="mod-scroll">
+						<table className="mod-table">
+							<thead>
+								<tr>
+									<th>Case</th>
+									<th>Player</th>
+									<th>Priority</th>
+									<th>Evidence</th>
+									<th>Category</th>
+									<th>Severity</th>
+									<th>Opened</th>
+									<th>Note</th>
+								</tr>
+							</thead>
+							<tbody>
+								{cases.map((c) => (
+									<tr key={c.caseId}>
+										<td>#{c.caseId}</td>
+										<td>
+											<button className="linkish" onClick={() => onOpenPlayer(c.playerId)}>
+												<PlayerName id={c.playerId} names={names} />
+											</button>
+										</td>
+										<td>{c.priority}</td>
+										<td>Level {c.evidenceLevel}</td>
+										<td>{c.category}</td>
+										<td>
+											<Severity value={c.severity} />
+										</td>
+										<td>{when(c.createdAt)}</td>
+										<td>
+											<details>
+												<summary className="linkish">Note</summary>
+												<p className="mod-plain-details">{c.note}</p>
+											</details>
+											<Evidence details={c.details} />
+										</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				)}
+			</section>
+
+			<section className="card">
+				<h2>Detection journal</h2>
+				<p className="muted">
+					The last 50 detections the server recorded, newest first, kept whether or not
+					anything came of them. Source names the detector that reported the row.
+				</p>
+				{journalError && <p className="error">{journalError}</p>}
+				{journalData === null ? (
+					!journalError && <p className="muted">Loading…</p>
+				) : detections.length === 0 ? (
+					<p className="muted">Nothing has been detected yet.</p>
+				) : (
+					<div className="mod-scroll">
+						<table className="mod-table">
+							<thead>
+								<tr>
+									<th>When</th>
+									<th>Player</th>
+									<th>Category</th>
+									<th>Severity</th>
+									<th>Source</th>
+									<th>Evidence</th>
+								</tr>
+							</thead>
+							<tbody>
+								{detections.map((d) => (
+									<tr key={d.detectionId}>
+										<td>{when(d.detectedAt)}</td>
+										<td>
+											<button className="linkish" onClick={() => onOpenPlayer(d.playerId)}>
+												<PlayerName id={d.playerId} names={names} />
+											</button>
+										</td>
+										<td>{d.category}</td>
+										<td>
+											<Severity value={d.severity} />
+										</td>
+										<td>{d.source}</td>
+										<td>
+											<Evidence details={d.details} />
+										</td>
+									</tr>
+								))}
+							</tbody>
+						</table>
+					</div>
+				)}
+			</section>
+		</>
 	)
 }
 
