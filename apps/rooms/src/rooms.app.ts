@@ -72,6 +72,7 @@ import {
 	moveSubRoom,
 	publishSubRoomSave,
 	removeCheer,
+	blobSha256,
 	removeFavorite,
 	removeRoomRole,
 	requestSubRoomSaveModeration,
@@ -4936,12 +4937,28 @@ const app = new Hono<App>()
 				AutoPublish?: boolean
 			}
 
+			// The blob hash the loader keys its download cache by. The client sends `Hash` when
+			// it has one (Studio does), but the GAME client is answered `{ filename }` by
+			// `storage` and posts `Hash: null` — which is why every save in the table stored a
+			// null `DataBlobHash`. Read it off the uploaded object instead: `storage` stamps a
+			// SHA-256 on every upload, so this is a HEAD, and only a blob predating that is
+			// downloaded to digest it.
+			const uploadedHash = async (filename: unknown): Promise<string | undefined> =>
+				typeof filename === 'string' && filename !== ''
+					? ((await blobSha256(c.env.CDN_ASSETS, `room/${filename}`)) ?? undefined)
+					: undefined
+			const postedHash = (hash: unknown): string | undefined =>
+				typeof hash === 'string' && hash !== '' ? hash : undefined
+			const subRoomDataHash =
+				postedHash(body.SubRoomData?.Hash) ?? (await uploadedHash(body.SubRoomData?.Filename))
+			const roomDataHash =
+				postedHash(body.RoomData?.Hash) ?? (await uploadedHash(body.RoomData?.Filename))
+
 			const result = await saveSubRoomData(c.env.DB, roomId, subRoomId, accountId, {
 				subRoomDataFilename: body.SubRoomData?.Filename,
-				subRoomDataHash:
-					typeof body.SubRoomData?.Hash === 'string' ? body.SubRoomData.Hash : undefined,
+				subRoomDataHash,
 				roomDataFilename: body.RoomData?.Filename,
-				roomDataHash: typeof body.RoomData?.Hash === 'string' ? body.RoomData.Hash : undefined,
+				roomDataHash,
 				unityAssetId: typeof body.UnityAssetId === 'string' ? body.UnityAssetId : undefined,
 				referencedUnityAssetIds: Array.isArray(body.ReferencedUnityAssetIds)
 					? body.ReferencedUnityAssetIds.filter((id): id is string => typeof id === 'string')

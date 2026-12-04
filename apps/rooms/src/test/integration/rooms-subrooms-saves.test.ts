@@ -297,6 +297,17 @@ describe('rooms endpoints', () => {
 				body: new URLSearchParams({ subRoomDataSaveId: String(saveId) }).toString(),
 			})
 
+		// The scene blob, uploaded the way `storage` stores it: the object carries a SHA-256
+		// checksum, which is what the save now records as `DataBlobHash`. The game client is
+		// answered `{ filename }` (not `{ Filename, Hash }` like Studio), so its save body
+		// carries `Hash: null` — the server has to read the hash itself.
+		const sceneBytes = new Uint8Array([1, 2, 3, 4, 5])
+		const sceneDigest = await crypto.subtle.digest('SHA-256', sceneBytes)
+		await env.CDN_ASSETS.put('room/2026-07-28/f176fc3b-scene', sceneBytes, {
+			sha256: sceneDigest,
+		})
+		const sceneHash = btoa(String.fromCharCode(...new Uint8Array(sceneDigest)))
+
 		// The exact body the live client posts after uploading both blobs to `storage`:
 		// SubRoomData is the scene blob, RoomData the metadata blob.
 		const res = await save({
@@ -331,9 +342,11 @@ describe('rooms endpoints', () => {
 			UgcSubVersion: 0,
 			ModerationState: 0,
 		})
-		// DataBlobHash rides along (null — the client sent `Hash: null`); UnityAssetId is
-		// omitted entirely rather than nulled, since the save carried none.
-		expect(live.CurrentSave!.DataBlobHash).toBeNull()
+		// DataBlobHash is the SERVER's reading of the uploaded blob, not the client's `Hash:
+		// null`: the loader keys its download cache by it. The metadata blob was never
+		// uploaded here, so the ROOM's hash stays null rather than inventing one.
+		expect(live.CurrentSave!.DataBlobHash).toBe(sceneHash)
+		// UnityAssetId is omitted entirely rather than nulled, since the save carried none.
 		expect('UnityAssetId' in live.CurrentSave!).toBe(false)
 
 		// It's on the room read too — that's what the loader actually fetches.
