@@ -465,10 +465,10 @@ describe('rooms endpoints', () => {
 		// Room 1 is the seeded DormRoom (IsDorm). A dorm is the player's own space with no
 		// publish step in the client, so staging one would make their edits permanently
 		// invisible — dorm saves go straight live.
-		// The save clears the dorm's already-joined marker (same key `match` reads), so
-		// the reload the client does right after mints a real session and downloads
-		// this save instead of loading the pre-save scene from `-2`.
-		await env.RECFLARE_PLAYER_SETTINGS.put('dorm:scene-joined:1', '1')
+		// The save marks the dorm's scene as saved (same key `match` reads in
+		// `dormSceneSavedKey`), so the reload the client does right after re-creates
+		// its session on the Photon room it is still connected to and downloads this
+		// save — instead of failing a new Photon join or loading the pre-save scene.
 		const res = await SELF.fetch(`${ORIGIN}/rooms/1/subrooms/1/data`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
@@ -482,7 +482,7 @@ describe('rooms endpoints', () => {
 		}
 		expect(sub.CurrentSave).toMatchObject({ DataBlob: 'dorm.room' })
 		expect(sub.StagedSubRoomDataSaveId).toBeNull()
-		expect(await env.RECFLARE_PLAYER_SETTINGS.get('dorm:scene-joined:1')).toBeNull()
+		expect(await env.RECFLARE_PLAYER_SETTINGS.get('dorm:scene-saved:1')).toBe('1')
 	})
 
 	it('save ids are globally unique across subrooms, so a bare id resolves', async () => {

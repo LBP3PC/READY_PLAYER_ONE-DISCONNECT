@@ -4986,16 +4986,16 @@ const app = new Hono<App>()
 			if (!result) {
 				return c.json({ success: false, error: 'This subroom does not exist!', value: null })
 			}
-
 			// A save is always followed by the client reloading the scene through
 			// `match` `matchmake/dorm` — and the load that follows a save must download
 			// THIS save. `match` answers `-2` (load locally, no download) to every entry
 			// after the process's first, so without this the freshly saved edits stay
-			// invisible until the next launch (Dec 2026). Drop the marker here — same key
-			// `match` reads in `dormSceneJoinedKey` — so the post-save entry mints a real
-			// session again. Worst case (KV lag) is one stale `-2`, never a failed join:
-			// a real session is always a fresh Photon room.
-			await c.env.RECFLARE_PLAYER_SETTINGS.delete(`dorm:scene-joined:${accountId}`)
+			// invisible until the next launch (Dec 2026). Mark the save here — same key
+			// `match` reads in `dormSceneSavedKey` — so the post-save entry re-creates its
+			// session on the Photon room the saver is still connected to: the join cannot
+			// fail (a new Photon id would, Dec 2026: result=3) and the fresh dataBlob
+			// still downloads. `match` consumes the mark on that entry.
+			await c.env.RECFLARE_PLAYER_SETTINGS.put(`dorm:scene-saved:${accountId}`, '1')
 
 			if (!isManager) {
 				await auditStaffRoomEdit(c, accountId, 'room_save', room, {
