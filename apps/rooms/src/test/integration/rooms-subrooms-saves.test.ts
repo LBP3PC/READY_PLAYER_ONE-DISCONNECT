@@ -389,11 +389,22 @@ describe('rooms endpoints', () => {
 		expect(restored.CurrentSave).toMatchObject({ SubRoomDataSaveId: firstId })
 
 		// A save id from a different subroom is rejected, even though ids are global.
-		const foreign = (await (
-			await publish(
-				((await subRoomOf(2, 2)) as unknown as Sub).CurrentSave!.SubRoomDataSaveId as number
-			)
-		).json()) as { success: boolean; error: string }
+		// Self-sufficient: with a -t filter this test runs alone, so (2, 2) may have no
+		// CurrentSave yet — create one instead of relying on an earlier test's save.
+		let foreignId = ((await subRoomOf(2, 2)) as unknown as Sub).CurrentSave?.SubRoomDataSaveId as unknown as number | undefined
+		if (typeof foreignId !== 'number') {
+			const mkForeign = await SELF.fetch(ORIGIN + '/rooms/2/subrooms/2/data', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', ...(await bearer('1')) },
+				body: JSON.stringify({
+					SubRoomData: { Filename: 'foreign.room', Hash: null, OwnershipProof: null },
+					AutoPublish: true,
+				}),
+			})
+			expect(mkForeign.status).toBe(200)
+			foreignId = ((await subRoomOf(2, 2)) as unknown as Sub).CurrentSave?.SubRoomDataSaveId as unknown as number | undefined
+		}
+		const foreign = (await (await publish(foreignId!)).json()) as { success: boolean; error: string }
 		expect(foreign.success).toBe(false)
 		expect(foreign.error).toBe('That save does not exist!')
 
