@@ -4980,8 +4980,13 @@ const app = new Hono<App>()
 			// `value` carries BOTH the updated room and the save just created — and `error`
 			// is null here, not the empty string the other room envelopes use. A staff save
 			// is pushed to the room's creator, whose open client is the one that needs it.
-			if (isManager) await pushRoomUpdate(c, accountId, result.room)
-			else if (typeof room.CreatorAccountId === 'number') {
+			//
+			// The saver is never pushed to here: they already hold this exact room in their
+			// save response, and pushing it back while their SaveRoom room operation is still
+			// open faults the operation on the client (colliding Reload) and drops them into
+			// their offline dorm — every save used to end in a dorm trip (Dec 2026). A staff
+			// save still notifies the creator, who did not save and holds no open SaveRoom.
+			if (!isManager && typeof room.CreatorAccountId === 'number') {
 				await pushRoomUpdate(c, room.CreatorAccountId, result.room)
 			}
 			await attachStudioUnityAssets(c.env.DB, [result.save])
