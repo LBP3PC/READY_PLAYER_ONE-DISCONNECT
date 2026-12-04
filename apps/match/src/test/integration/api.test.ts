@@ -2418,6 +2418,43 @@ describe('auth-gated endpoints', () => {
 		expect(third.roomInstanceId).toBe(-2)
 	})
 
+	// A save in ANOTHER room reloads through `/dorm` too — and must keep the
+	// caller where it is: same session row, same Photon room, that room's
+	// current scene — never a yank to the dorm.
+	test('POST /matchmake/dorm keeps the caller in its room after a save elsewhere', async () => {
+		const headers = await bearer('45')
+		const callDorm = async () =>
+			(
+			await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+						method: 'POST',
+						headers,
+					})
+				).json()
+			).roomInstance
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:45')
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-saved:45')
+		const elsewhere = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/room/2`, {
+				method: 'POST',
+				headers,
+			})
+		).json()) as {
+			roomInstance: { roomInstanceId: number; roomId: number; photonRoomId: string }
+		}
+		const there = elsewhere.roomInstance
+		expect(there.roomInstanceId).toBeGreaterThan(2)
+		expect(there.roomId).toBe(2)
+
+		// `rooms` marks the save; the reload must answer the room the caller is
+		// actually in — same session, same Photon room — and consume the mark.
+		await env.RECFLARE_PLAYER_SETTINGS.put('dorm:scene-saved:45', '1')
+const back = await callDorm()
+		expect(back.roomInstanceId).toBe(there.roomInstanceId)
+		expect(back.photonRoomId).toBe(there.photonRoomId)
+		expect(back.roomId).toBe(2)
+		expect(await env.RECFLARE_PLAYER_SETTINGS.get('dorm:scene-saved:45')).toBeNull()
+	})
 	test('the presence gate never applies to dorm re-entry: -2 needs no presence', async () => {
 		const accountId = 9430
 		const dorm = async () =>

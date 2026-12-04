@@ -2230,8 +2230,12 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 	// (Dec 2026: result=3 on every post-save reload), while `-2` would show the
 	// pre-save scene. `rooms` marks each save; consume the mark here and mint the new
 	// session on the SAME Photon room the caller is live in — the join is a no-op
-	// success, and the fresh dataBlob still downloads. Anything without a live dorm
-	// session to reuse falls through to the offline dorm below.
+	// success, and the fresh dataBlob still downloads. A save in ANOTHER room lands
+	// here too (the client reloads through `/dorm` after every save): then the answer
+	// is the room the caller is actually in — same session, same Photon room — with
+	// that room's current scene, so the save keeps it where it is instead of
+	// yanking it to the dorm. Anything without a live session to answer falls through
+	// to the offline dorm below.
 	const saved = await c.env.RECFLARE_PLAYER_SETTINGS.get(dormSceneSavedKey(accountId))
 	if (saved !== null) {
 		await c.env.RECFLARE_PLAYER_SETTINGS.delete(dormSceneSavedKey(accountId))
@@ -2270,6 +2274,22 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 					photonRoomId: reuse.photonRoomId,
 				})
 				return roomInstanceFromRoom(c.env, room, true, reuse.roomInstanceId, reuse.photonRoomId)
+			}
+		}
+		// The save happened in another room (see above): stay there.
+		if (cur && cur.roomInstanceId > 0 && cur.roomId !== f.roomId) {
+			const current = await getRoomById(c.env.DB, cur.roomId)
+			if (current) {
+				return roomInstanceFromRoom(
+					c.env,
+					current,
+					cur.isPrivate,
+					cur.roomInstanceId,
+					cur.photonRoomId,
+					cur.subRoomId,
+					cur.eventId,
+					cur.isInProgress
+				)
 			}
 		}
 	}
