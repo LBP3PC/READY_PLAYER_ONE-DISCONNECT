@@ -2418,15 +2418,12 @@ describe('auth-gated endpoints', () => {
 		expect(third.roomInstanceId).toBe(-2)
 	})
 
-	// A save in ANOTHER room reloads through `/dorm` too — and must keep the
-	// caller where it is: same session row, same Photon room, that room's
-	// current scene — never a yank to the dorm.
-	test('POST /matchmake/dorm keeps the caller in its room after a save elsewhere', async () => {
+	test('POST /matchmake/dorm re-creates a solo caller session after a save elsewhere', async () => {
 		const headers = await bearer('45')
 		const callDorm = async () =>
 			(
-			await (
-				await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+				await (
+					await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
 						method: 'POST',
 						headers,
 					})
@@ -2434,26 +2431,142 @@ describe('auth-gated endpoints', () => {
 			).roomInstance
 		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:45')
 		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-saved:45')
-		const elsewhere = (await (
-			await exports.default.fetch(`${ORIGIN}/matchmake/room/2`, {
-				method: 'POST',
-				headers,
-			})
-		).json()) as {
-			roomInstance: { roomInstanceId: number; roomId: number; photonRoomId: string }
+		// A session of room 2 owned by the caller, nobody else in it — planted
+		// directly (row + presence) so no other test's rows can interfere.
+		const photon = '11111111-2222-4333-8444-555555555555'
+		const minted = await createRoomInstance(env.DB, {
+			ownerAccountId: 45,
+			roomId: 2,
+			subRoomId: 2,
+			location: RECCENTER_SCENE,
+			dataBlob: 'test-blob-45',
+			photonRoomId: photon,
+			photonRegionId: 'us',
+			name: '^RecCenter',
+			maxCapacity: 12,
+			isPrivate: false,
+			roomInstanceType: 0,
+			gameVersion: '20230414',
+		})
+		const wire = {
+			roomInstanceId: minted.roomInstanceId,
+			roomId: 2,
+			subRoomId: 2,
+			roomInstanceType: 0,
+			location: RECCENTER_SCENE,
+			dataBlob: 'test-blob-45',
+			eventId: 0,
+			clubId: 0,
+			roomCode: '',
+			photonRegion: 'us',
+			photonRegionId: 'us',
+			photonRoomId: photon,
+			playerIds: [],
+			name: '^RecCenter',
+			maxCapacity: 12,
+			isFull: false,
+			isPrivate: false,
+			isInProgress: false,
+			EncryptVoiceChat: false,
 		}
-		const there = elsewhere.roomInstance
-		expect(there.roomInstanceId).toBeGreaterThan(2)
-		expect(there.roomId).toBe(2)
-
-		// `rooms` marks the save; the reload must answer the room the caller is
-		// actually in — same session, same Photon room — and consume the mark.
+		await setPresence(env.DB, {
+			accountId: 45,
+			roomInstance: wire,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: '20260323.14',
+		})
+		// `rooms` marks the save; the reload must mint a NEW session row on the
+		// SAME Photon room (the new id forces the client to reload, the unchanged
+		// Photon room makes the join a no-op) — and consume the mark.
 		await env.RECFLARE_PLAYER_SETTINGS.put('dorm:scene-saved:45', '1')
-const back = await callDorm()
-		expect(back.roomInstanceId).toBe(there.roomInstanceId)
-		expect(back.photonRoomId).toBe(there.photonRoomId)
+		const back = await callDorm()
+		expect(back.roomInstanceId).not.toBe(minted.roomInstanceId)
+		expect(back.photonRoomId).toBe(photon)
 		expect(back.roomId).toBe(2)
 		expect(await env.RECFLARE_PLAYER_SETTINGS.get('dorm:scene-saved:45')).toBeNull()
+		expect(await getRoomInstance(env.DB, back.roomInstanceId)).not.toBeNull()
+		expect(await getRoomInstance(env.DB, minted.roomInstanceId)).toBeNull()
+	})
+
+	test('POST /matchmake/dorm never moves a shared row after a save elsewhere', async () => {
+		const headers = await bearer('47')
+		const callDorm = async () =>
+			(
+				await (
+					await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+						method: 'POST',
+						headers,
+					})
+				).json()
+			).roomInstance
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:47')
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-saved:47')
+		const photon = '22222222-3333-4444-8555-666666666666'
+		const minted = await createRoomInstance(env.DB, {
+			ownerAccountId: 47,
+			roomId: 2,
+			subRoomId: 2,
+			location: RECCENTER_SCENE,
+			dataBlob: 'test-blob-47',
+			photonRoomId: photon,
+			photonRegionId: 'us',
+			name: '^RecCenter',
+			maxCapacity: 12,
+			isPrivate: false,
+			roomInstanceType: 0,
+			gameVersion: '20230414',
+		})
+		const wire = {
+			roomInstanceId: minted.roomInstanceId,
+			roomId: 2,
+			subRoomId: 2,
+			roomInstanceType: 0,
+			location: RECCENTER_SCENE,
+			dataBlob: 'test-blob-47',
+			eventId: 0,
+			clubId: 0,
+			roomCode: '',
+			photonRegion: 'us',
+			photonRegionId: 'us',
+			photonRoomId: photon,
+			playerIds: [],
+			name: '^RecCenter',
+			maxCapacity: 12,
+			isFull: false,
+			isPrivate: false,
+			isInProgress: false,
+			EncryptVoiceChat: false,
+		}
+		// Two occupants on the same row: the reload must leave the row alone and
+		// answer it as-is — no delete, no new session, no TP to the dorm.
+		await setPresence(env.DB, {
+			accountId: 47,
+			roomInstance: wire,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: '20260323.14',
+		})
+		await setPresence(env.DB, {
+			accountId: 48,
+			roomInstance: wire,
+			statusVisibility: 0,
+			deviceClass: 0,
+			vrMovementMode: 1,
+			platform: 0,
+			appVersion: '20260323.14',
+		})
+		await env.RECFLARE_PLAYER_SETTINGS.put('dorm:scene-saved:47', '1')
+		const back = await callDorm()
+		expect(back.roomInstanceId).toBe(minted.roomInstanceId)
+		expect(back.photonRoomId).toBe(photon)
+		expect(back.roomId).toBe(2)
+		expect(await env.RECFLARE_PLAYER_SETTINGS.get('dorm:scene-saved:47')).toBeNull()
+		expect(await getRoomInstance(env.DB, minted.roomInstanceId)).not.toBeNull()
 	})
 	test('the presence gate never applies to dorm re-entry: -2 needs no presence', async () => {
 		const accountId = 9430

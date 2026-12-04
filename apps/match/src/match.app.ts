@@ -8,6 +8,7 @@ import {
 	areFriends,
 	canManageRoom,
 	countOnlinePlayers,
+	countPlayersInInstance,
 	createRoomInstance,
 	createRoomInvite,
 	deleteAbandonedPrivateInstance,
@@ -2228,68 +2229,78 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 	// A save uploads a new scene and the client reloads through here seconds later,
 	// still connected to its Photon room: answering a new Photon id fails that join
 	// (Dec 2026: result=3 on every post-save reload), while `-2` would show the
-	// pre-save scene. `rooms` marks each save; consume the mark here and mint the new
-	// session on the SAME Photon room the caller is live in — the join is a no-op
-	// success, and the fresh dataBlob still downloads. A save in ANOTHER room lands
-	// here too (the client reloads through `/dorm` after every save): then the answer
-	// is the room the caller is actually in — same session, same Photon room — with
-	// that room's current scene, so the save keeps it where it is instead of
-	// yanking it to the dorm. Anything without a live session to answer falls through
-	// to the offline dorm below.
+	// pre-save scene. `rooms` marks each save; consume the mark here. Solo on the
+	// saved row, mint the new session on the SAME Photon room the caller is live
+	// in — the new id makes the client reload, the unchanged Photon room makes the
+	// join a no-op success, and the fresh dataBlob downloads. The client reloads
+	// through `/dorm` after every save, dorm or not, so this covers all rooms. A
+	// row that is shared (or gone) is never touched: the caller keeps its session
+	// with no forced reload — and no TP to the dorm either. Anything without a
+	// live session at all falls through to the offline dorm below.
 	const saved = await c.env.RECFLARE_PLAYER_SETTINGS.get(dormSceneSavedKey(accountId))
 	if (saved !== null) {
 		await c.env.RECFLARE_PLAYER_SETTINGS.delete(dormSceneSavedKey(accountId))
 		const presence = await getPresence<RoomInstance>(c.env.DB, accountId)
 		const cur = presence?.roomInstance
-		if (cur && cur.roomInstanceId > 0 && cur.roomId === f.roomId) {
+		if (cur && cur.roomInstanceId > 0) {
 			const stored = await getStoredRoomInstance(c.env.DB, cur.roomInstanceId)
+			// Solo on the row the save landed in (presence still names it and nobody
+			// else is in it): re-create the session on the SAME Photon room with the
+			// fresh scene. The new id makes the client reload; the unchanged Photon
+			// room makes the join a no-op success.
 			if (
 				stored !== null &&
-				stored.roomId === f.roomId &&
+				stored.roomId === cur.roomId &&
 				stored.ownerAccountId === accountId &&
-				stored.isPrivate
+				(await countPlayersInInstance(c.env.DB, cur.roomInstanceId)) <= 1
 			) {
-				// The old row is abandoned the moment presence moves to the new one
-				// (same Photon room id — the photon_room_id unique index forbids sharing it).
-				await deleteRoomInstances(c.env.DB, [cur.roomInstanceId])
-				const reuseGameVersion = await callerGameVersion(c)
-				const reuse = await createRoomInstance(c.env.DB, {
-					ownerAccountId: accountId,
-					roomId: f.roomId,
-					subRoomId: f.subRoomId,
-					location: f.location,
-					dataBlob: f.dataBlob,
-					photonRoomId: stored.photonRoomId,
-					photonRegionId: stored.photonRegionId,
-					name: f.name,
-					maxCapacity: f.maxCapacity,
-					isPrivate: true,
-					roomInstanceType: f.roomInstanceType,
-					gameVersion: reuseGameVersion,
-				})
-				logger.info('dorm instance re-created on the live Photon room after a save', {
-					accountId,
-					roomId: reuse.roomId,
-					roomInstanceId: reuse.roomInstanceId,
-					photonRoomId: reuse.photonRoomId,
-				})
-				return roomInstanceFromRoom(c.env, room, true, reuse.roomInstanceId, reuse.photonRoomId)
+				const target = cur.roomId === f.roomId ? room : await getRoomById(c.env.DB, cur.roomId)
+				if (target) {
+					const tf = cur.roomId === f.roomId ? f : instanceFieldsFromRoom(target, cur.subRoomId)
+					// The old row is abandoned the moment presence moves to the new one
+					// (same Photon room id — the photon_room_id unique index forbids sharing it).
+					await deleteRoomInstances(c.env.DB, [cur.roomInstanceId])
+					const reuseGameVersion = await callerGameVersion(c)
+					const reuse = await createRoomInstance(c.env.DB, {
+						ownerAccountId: accountId,
+						roomId: tf.roomId,
+						subRoomId: tf.subRoomId,
+						location: tf.location,
+						dataBlob: tf.dataBlob,
+						photonRoomId: stored.photonRoomId,
+						photonRegionId: stored.photonRegionId,
+						name: tf.name,
+						maxCapacity: tf.maxCapacity,
+						isPrivate: stored.isPrivate,
+						roomInstanceType: tf.roomInstanceType,
+						gameVersion: reuseGameVersion,
+					})
+					logger.info('post-save session re-created on the live Photon room', {
+						accountId,
+						roomId: reuse.roomId,
+						roomInstanceId: reuse.roomInstanceId,
+						photonRoomId: reuse.photonRoomId,
+					})
+					return roomInstanceFromRoom(c.env, target, stored.isPrivate, reuse.roomInstanceId, reuse.photonRoomId)
+				}
 			}
-		}
-		// The save happened in another room (see above): stay there.
-		if (cur && cur.roomInstanceId > 0 && cur.roomId !== f.roomId) {
-			const current = await getRoomById(c.env.DB, cur.roomId)
-			if (current) {
-				return roomInstanceFromRoom(
-					c.env,
-					current,
-					cur.isPrivate,
-					cur.roomInstanceId,
-					cur.photonRoomId,
-					cur.subRoomId,
-					cur.eventId,
-					cur.isInProgress
-				)
+			// A row that is shared (or gone) is never touched: answer the room the
+			// caller is actually in — same session, same Photon room — instead of
+			// yanking it to the dorm. No forced reload, but no TP either.
+			if (cur.roomId !== f.roomId) {
+				const current = await getRoomById(c.env.DB, cur.roomId)
+				if (current) {
+					return roomInstanceFromRoom(
+						c.env,
+						current,
+						cur.isPrivate,
+						cur.roomInstanceId,
+						cur.photonRoomId,
+						cur.subRoomId,
+						cur.eventId,
+						cur.isInProgress
+					)
+				}
 			}
 		}
 	}
