@@ -2368,13 +2368,54 @@ describe('auth-gated endpoints', () => {
 		expect(back.roomInstance.photonRoomId).toBe(`rec.${first.roomInstance.roomId}`)
 		expect(await getRoomInstance(env.DB, -2)).toBeNull()
 
-		// A new launch clears the marker, so its first entry is a real session again — the only
-		// way a scene SAVED since (a new blob) reaches a client that never fetches it offline.
+		// A new launch clears the marker, so its first entry is a real session again. A save in
+		// between needs no relaunch either: `rooms` marks it and the next entry re-creates
+		// the session on the live Photon room (see below), so the fresh scene downloads.
 		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:43')
 		const later = await dorm('20250718.01')
 		expect(later.roomInstance.roomId).toBe(first.roomInstance.roomId)
 		expect(later.roomInstance.roomInstanceId).not.toBe(first.roomInstance.roomInstanceId)
 		expect(later.roomInstance.photonRoomId).not.toBe(first.roomInstance.photonRoomId)
+	})
+
+	// A save uploads a new scene and the client reloads seconds later, still
+	// connected to its Photon room: minting a new Photon id fails that join
+	// (Dec 2026: result=3), while `-2` would show the pre-save scene. So the
+	// post-save entry re-creates the session on the SAME Photon room — the join
+	// is a no-op success and the fresh dataBlob still downloads.
+	test('POST /matchmake/dorm re-creates the session on the live Photon room after a save', async () => {
+		const headers = await bearer('44')
+		const dorm = async () =>
+			(
+				(await (
+					await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+						method: 'POST',
+						headers,
+					})
+				).json()) as {
+					roomInstance: { roomInstanceId: number; roomId: number; photonRoomId: string }
+				}
+			).roomInstance
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:44')
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-saved:44')
+		const first = await dorm()
+		expect(first.roomInstanceId).toBeGreaterThan(2)
+
+		// `rooms` marks the save; the reload must keep the Photon room (the join
+		// the client is already on cannot fail) on a NEW session row carrying the
+		// current scene — and consume the mark.
+		await env.RECFLARE_PLAYER_SETTINGS.put('dorm:scene-saved:44', '1')
+		const second = await dorm()
+		expect(second.roomInstanceId).not.toBe(first.roomInstanceId)
+		expect(second.photonRoomId).toBe(first.photonRoomId)
+		expect(second.roomId).toBe(first.roomId)
+		expect(await env.RECFLARE_PLAYER_SETTINGS.get('dorm:scene-saved:44')).toBeNull()
+		expect(await getRoomInstance(env.DB, second.roomInstanceId)).not.toBeNull()
+
+		// And the entry after that is the offline dorm again — re-entries without a
+		// save in between never mint rows.
+		const third = await dorm()
+		expect(third.roomInstanceId).toBe(-2)
 	})
 
 	test('the presence gate never applies to dorm re-entry: -2 needs no presence', async () => {

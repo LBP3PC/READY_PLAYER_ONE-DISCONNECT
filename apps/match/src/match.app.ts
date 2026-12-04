@@ -2161,6 +2161,15 @@ function dormSceneJoinedKey(accountId: number) {
 	return `dorm:scene-joined:${accountId}`
 }
 
+/**
+ * Set by `rooms` on every successful subroom save, consumed on the next dorm entry.
+ * Same literal lives in `rooms`' save route (it cannot import this file) — keep the
+ * two in sync.
+ */
+function dormSceneSavedKey(accountId: number) {
+	return `dorm:scene-saved:${accountId}`
+}
+
 /** The KV key holding the dorm session a launch minted, for the matchmake that follows it. */
 function dormSceneHandoffKey(accountId: number) {
 	return `dorm:scene-handoff:${accountId}`
@@ -2214,6 +2223,54 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 		if (stored !== null && stored.roomId === f.roomId) {
 			await c.env.RECFLARE_PLAYER_SETTINGS.put(dormSceneJoinedKey(accountId), '1')
 			return roomInstanceFromRoom(c.env, room, true, stored.roomInstanceId, stored.photonRoomId)
+		}
+	}
+	// A save uploads a new scene and the client reloads through here seconds later,
+	// still connected to its Photon room: answering a new Photon id fails that join
+	// (Dec 2026: result=3 on every post-save reload), while `-2` would show the
+	// pre-save scene. `rooms` marks each save; consume the mark here and mint the new
+	// session on the SAME Photon room the caller is live in — the join is a no-op
+	// success, and the fresh dataBlob still downloads. Anything without a live dorm
+	// session to reuse falls through to the offline dorm below.
+	const saved = await c.env.RECFLARE_PLAYER_SETTINGS.get(dormSceneSavedKey(accountId))
+	if (saved !== null) {
+		await c.env.RECFLARE_PLAYER_SETTINGS.delete(dormSceneSavedKey(accountId))
+		const presence = await getPresence<RoomInstance>(c.env.DB, accountId)
+		const cur = presence?.roomInstance
+		if (cur && cur.roomInstanceId > 0 && cur.roomId === f.roomId) {
+			const stored = await getStoredRoomInstance(c.env.DB, cur.roomInstanceId)
+			if (
+				stored !== null &&
+				stored.roomId === f.roomId &&
+				stored.ownerAccountId === accountId &&
+				stored.isPrivate
+			) {
+				// The old row is abandoned the moment presence moves to the new one
+				// (same Photon room id — the photon_room_id unique index forbids sharing it).
+				await deleteRoomInstances(c.env.DB, [cur.roomInstanceId])
+				const reuseGameVersion = await callerGameVersion(c)
+				const reuse = await createRoomInstance(c.env.DB, {
+					ownerAccountId: accountId,
+					roomId: f.roomId,
+					subRoomId: f.subRoomId,
+					location: f.location,
+					dataBlob: f.dataBlob,
+					photonRoomId: stored.photonRoomId,
+					photonRegionId: stored.photonRegionId,
+					name: f.name,
+					maxCapacity: f.maxCapacity,
+					isPrivate: true,
+					roomInstanceType: f.roomInstanceType,
+					gameVersion: reuseGameVersion,
+				})
+				logger.info('dorm instance re-created on the live Photon room after a save', {
+					accountId,
+					roomId: reuse.roomId,
+					roomInstanceId: reuse.roomInstanceId,
+					photonRoomId: reuse.photonRoomId,
+				})
+				return roomInstanceFromRoom(c.env, room, true, reuse.roomInstanceId, reuse.photonRoomId)
+			}
 		}
 	}
 	// Every join after the process's first fails in the client (see `dormSceneJoinedKey`):
