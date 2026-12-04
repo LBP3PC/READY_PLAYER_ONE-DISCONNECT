@@ -4988,6 +4988,19 @@ const app = new Hono<App>()
 			// save still notifies the creator, who did not save and holds no open SaveRoom.
 			if (!isManager && typeof room.CreatorAccountId === 'number') {
 				await pushRoomUpdate(c, room.CreatorAccountId, result.room)
+				logger.info('room save: RoomUpdate pushed to creator', {
+					roomId,
+					subRoomId,
+					saveId: result.save.SubRoomDataSaveId,
+					saverAccountId: accountId,
+				})
+			} else {
+				logger.info('room save: RoomUpdate push skipped for saver', {
+					roomId,
+					subRoomId,
+					saveId: result.save.SubRoomDataSaveId,
+					saverAccountId: accountId,
+				})
 			}
 			await attachStudioUnityAssets(c.env.DB, [result.save])
 			return c.json({
