@@ -2338,7 +2338,7 @@ describe('auth-gated endpoints', () => {
 		expect((await dorm()).roomId).toBe(provisioned)
 	})
 
-	test('POST /matchmake/dorm gives every entry, and so every client build, its own dorm instance', async () => {
+	test('POST /matchmake/dorm mints a real session once, then answers the offline dorm', async () => {
 		const dorm = async (version: string) =>
 			(await (
 				await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
@@ -2349,27 +2349,111 @@ describe('auth-gated endpoints', () => {
 				roomInstance: { roomId: number; photonRoomId: string; roomInstanceId: number }
 			}
 
-		// Same dorm ROOM whichever build the owner is on — it's their one dorm...
-		const older = await dorm('20250424.01')
-		const newer = await dorm('20250718.01')
-		expect(newer.roomInstance.roomId).toBe(older.roomInstance.roomId)
+		// An earlier test may have left this account marked as already joined.
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:43')
 
-		// ...but a separate session per entry. A dorm takes guests, so a mixed session is
-		// a room where neither side can see what the other spawned; the owner on a new
-		// build and a guest still on the old one were deliberately kept apart, and since
-		// every entry now mints its own session that holds by construction.
-		expect(newer.roomInstance.roomInstanceId).not.toBe(older.roomInstance.roomInstanceId)
-		expect(newer.roomInstance.photonRoomId).not.toBe(older.roomInstance.photonRoomId)
+		// The FIRST entry of a visit is a real session: that is the join the client downloads
+		// and applies the saved scene through.
+		const first = await dorm('20250424.01')
+		expect(first.roomInstance.roomId).toBeGreaterThan(2)
+		expect(first.roomInstance.roomInstanceId).toBeGreaterThan(2)
+		expect(await getRoomInstance(env.DB, first.roomInstance.roomInstanceId)).not.toBeNull()
 
-		// Coming back — on either build — never hands back a session already used; it is
-		// always a Photon room nobody has joined before.
-		const seen = new Set([older.roomInstance.photonRoomId, newer.roomInstance.photonRoomId])
-		for (const version of ['20250424.01', '20250718.01']) {
-			const again = await dorm(version)
-			expect(again.roomInstance.roomId).toBe(older.roomInstance.roomId)
-			expect(seen.has(again.roomInstance.photonRoomId)).toBe(false)
-			seen.add(again.roomInstance.photonRoomId)
+		// Leaving and coming straight back — the same client process — is answered the offline
+		// dorm instead. That second join is the one the client fails with `Code 8700`, and `-2`
+		// joins no Photon room at all: it loads locally, with the scene it just downloaded.
+		const back = await dorm('20250424.01')
+		expect(back.roomInstance.roomId).toBe(first.roomInstance.roomId)
+		expect(back.roomInstance.roomInstanceId).toBe(-2)
+		expect(back.roomInstance.photonRoomId).toBe(`rec.${first.roomInstance.roomId}`)
+		expect(await getRoomInstance(env.DB, -2)).toBeNull()
+
+		// A new launch clears the marker, so its first entry is a real session again — the only
+		// way a scene SAVED since (a new blob) reaches a client that never fetches it offline.
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:43')
+		const later = await dorm('20250718.01')
+		expect(later.roomInstance.roomId).toBe(first.roomInstance.roomId)
+		expect(later.roomInstance.roomInstanceId).not.toBe(first.roomInstance.roomInstanceId)
+		expect(later.roomInstance.photonRoomId).not.toBe(first.roomInstance.photonRoomId)
+	})
+
+	test('the presence gate never applies to dorm re-entry: -2 needs no presence', async () => {
+		const accountId = 9430
+		const dorm = async () =>
+			(await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+					method: 'POST',
+					headers: await bearer(String(accountId)),
+				})
+			).json()) as {
+				roomInstance: { roomId: number; photonRoomId: string; roomInstanceId: number }
+			}
+
+		await env.RECFLARE_PLAYER_SETTINGS.delete(`dorm:scene-joined:${accountId}`)
+		try {
+			// The first entry mints a real private session and records the client's presence.
+			const first = await dorm()
+			expect(first.roomInstance.roomInstanceId).toBeGreaterThan(2)
+			expect(await getPresence(env.DB, accountId)).not.toBeNull()
+
+			// Remove BOTH things a public/shared reuse search needs: the live presence and the
+			// room_instance row. getJoinableInstance/getSharedPrivateInstance would now find
+			// nothing. Dorm re-entry must still answer the offline dorm, because it never runs
+			// either search.
+			await env.DB.prepare('DELETE FROM presence WHERE account_id = ?1').bind(accountId).run()
+			await env.DB.prepare('DELETE FROM room_instance WHERE id = ?1')
+				.bind(first.roomInstance.roomInstanceId)
+				.run()
+
+			const back = await dorm()
+			expect(back.roomInstance.roomId).toBe(first.roomInstance.roomId)
+			expect(back.roomInstance.roomInstanceId).toBe(-2)
+			expect(back.roomInstance.photonRoomId).toBe(`rec.${first.roomInstance.roomId}`)
+			expect(await getRoomInstance(env.DB, first.roomInstance.roomInstanceId)).toBeNull()
+		} finally {
+			await env.RECFLARE_PLAYER_SETTINGS.delete(`dorm:scene-joined:${accountId}`)
+			await env.DB.prepare('DELETE FROM presence WHERE account_id = ?1').bind(accountId).run()
 		}
+	})
+
+	test('a matchmake echoes the request’s CorrelationId (and mirrors errorCode as result)', async () => {
+		// The client tags each attempt with a GUID and won't accept a session whose
+		// response doesn't carry the same one back ("Unable to connect to game session").
+		const correlationId = 'b71abbbb-93e1-4d67-94da-64e6f554863a'
+		const dorm = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {
+				method: 'POST',
+				headers: {
+					...(await bearer('43')),
+					'content-type': 'application/x-www-form-urlencoded',
+				},
+				// Verbatim from the client, unread fields included.
+				body: `BypassMovementModeRestriction=False&LoginLock=40bacd8f-7c60-4d49-93f9-462b096602de&VoiceServerVersion=gameserver-2&CorrelationId=${correlationId}&MaxPersistenceVersion=227`,
+			})
+		).json()) as { errorCode: number; result: number; correlationId: string }
+		expect(dorm.correlationId).toBe(correlationId)
+		// Both names for the one code, always in agreement.
+		expect(dorm.result).toBe(0)
+		expect(dorm.errorCode).toBe(0)
+
+		// A room matchmake echoes it too, and so does a refusal — a refused attempt the
+		// client can't correlate is one it goes on waiting for.
+		const room = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/room/999999`, {
+				method: 'POST',
+				headers: {
+					...(await bearer('43')),
+					'content-type': 'application/x-www-form-urlencoded',
+				},
+				body: `JoinMode=0&CorrelationId=${correlationId}`,
+			})
+		).json()) as { errorCode: number; result: number; roomInstance: null; correlationId: string }
+		expect(room).toEqual({
+			errorCode: 20,
+			result: 20,
+			roomInstance: null,
+			correlationId,
+		})
 	})
 
 	test('a matchmake echoes the request’s CorrelationId (and mirrors errorCode as result)', async () => {
@@ -2921,20 +3005,34 @@ describe('auth-gated endpoints', () => {
 		expect(first?.roomInstanceId).toBeTypeOf('number')
 		expect(await getRoomInstance(env.DB, first!.roomInstanceId)).not.toBeNull()
 
-		// ...and the client asks for `dorm` seconds later, which mints a new one — never the
-		// same Photon room, or the build that just left would share it with the new one.
+		// ...and the client asks for `dorm` seconds later: the session login minted is handed
+		// back ONCE, so load-in joins the room it was told about — that join is the download.
+		const handoff = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, { method: 'POST', headers })
+		).json()) as { roomInstance: { roomInstanceId: number } }
+		expect(handoff.roomInstance.roomInstanceId).toBe(first?.roomInstanceId)
+
+		// The ask after that is the offline dorm: never a second join in the same process.
+		// The abandoned session is retired at once, not one grace window later, and the
+		// presence names the offline dorm that stayed.
 		const matchmaked = (await (
 			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, { method: 'POST', headers })
 		).json()) as { roomInstance: { roomInstanceId: number; photonRoomId: string } }
-		expect(matchmaked.roomInstance.roomInstanceId).not.toBe(first?.roomInstanceId)
+		expect(matchmaked.roomInstance.roomInstanceId).toBe(-2)
 		expect(matchmaked.roomInstance.photonRoomId).not.toBe(first?.photonRoomId)
-
-		// The abandoned session is retired at once, not one grace window later, and the
-		// presence names the one that stayed.
 		expect(await getRoomInstance(env.DB, first!.roomInstanceId)).toBeNull()
-		expect(await getRoomInstance(env.DB, matchmaked.roomInstance.roomInstanceId)).not.toBeNull()
 		const now = await getPresence<{ roomInstanceId: number }>(env.DB, 8203)
-		expect(now?.roomInstance?.roomInstanceId).toBe(matchmaked.roomInstance.roomInstanceId)
+		expect(now?.roomInstance?.roomInstanceId).toBe(-2)
+
+		// A new launch (marker cleared) mints a real session again — a new Photon room, never
+		// the one the login named.
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:8203')
+		const reborn = (await (
+			await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, { method: 'POST', headers })
+		).json()) as { roomInstance: { roomInstanceId: number; photonRoomId: string } }
+		expect(reborn.roomInstance.roomInstanceId).toBeGreaterThan(2)
+		expect(reborn.roomInstance.photonRoomId).not.toBe(first?.photonRoomId)
+		expect(await getRoomInstance(env.DB, reborn.roomInstance.roomInstanceId)).not.toBeNull()
 	})
 
 	test('/matchmake/dorm leaves a session that is public or occupied alone', async () => {
@@ -3307,6 +3405,9 @@ describe('auth-gated endpoints', () => {
 				roomInstance: { roomInstanceId: number; roomId: number; photonRoomId: string }
 			}
 
+		// A real session is needed for the row to sweep: clear the joined marker a prior test
+		// may have left this account in.
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:833')
 		const dorm = await enterDorm()
 		await expirePresence(833)
 		await backdateInstance(dorm.roomInstance.roomInstanceId)
@@ -3321,6 +3422,7 @@ describe('auth-gated endpoints', () => {
 		// session of it. Freshness is read off the Photon room (a new GUID per instance)
 		// rather than the id: ids come from MAX(id) + 1, so retiring the newest row hands
 		// its number straight back to the next instance created.
+		await env.RECFLARE_PLAYER_SETTINGS.delete('dorm:scene-joined:833')
 		const again = await enterDorm()
 		expect(again.roomInstance.roomId).toBe(dorm.roomInstance.roomId)
 		expect(again.roomInstance.photonRoomId).not.toBe(dorm.roomInstance.photonRoomId)
@@ -4397,8 +4499,9 @@ describe('auth-gated endpoints', () => {
 		try {
 			const invitee = await v2('/matchmake/v2/room/6/6', '9880', 2)
 			expect(invitee.RoomInstance?.RoomInstanceId).toBe(v1.roomInstance?.roomInstanceId)
-			// Standing in it now, so the 2023 spelling moves them to the only other
-			// session — the one the creator abandoned — rather than back into the same id.
+			// Standing in it now, so the 2023 spelling moves them out of the shared
+			// session. The abandoned one is empty and NOT reused: its Photon room is gone,
+			// so this mints a fresh private session instead (the Code 8700 fix).
 			const again = (await (
 				await exports.default.fetch(`${ORIGIN}/matchmake/room/6`, {
 					method: 'POST',
@@ -4410,13 +4513,14 @@ describe('auth-gated endpoints', () => {
 				})
 			).json()) as { roomInstance: { roomInstanceId: number; isPrivate: boolean } | null }
 			expect(again.roomInstance?.isPrivate).toBe(true)
-			expect(again.roomInstance?.roomInstanceId).toBe(own.RoomInstance?.RoomInstanceId)
-			// Still exactly the two sessions: nothing was minted for anyone it admitted.
+			expect(again.roomInstance?.roomInstanceId).not.toBe(v1.roomInstance?.roomInstanceId)
+			expect(again.roomInstance?.roomInstanceId).not.toBe(own.RoomInstance?.RoomInstanceId)
+			// A third session: the abandoned shell stays empty until the sweep retires it.
 			expect(
 				await env.DB.prepare('SELECT COUNT(*) AS n FROM room_instance WHERE room_id = 6').first<{
 					n: number
 				}>()
-			).toEqual({ n: 2 })
+			).toEqual({ n: 3 })
 		} finally {
 			await env.DB.prepare('DELETE FROM room_invite WHERE to_player_id = 9880').run()
 			await env.DB.prepare('DELETE FROM presence WHERE account_id = 9880').run()

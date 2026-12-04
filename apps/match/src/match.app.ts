@@ -46,6 +46,7 @@ import {
 	isRolloutGameVersion,
 	MatchmakingErrorCode,
 	MessageType,
+	OFFLINE_DORM_INSTANCE_ID,
 	MOST_ACTIVE_CLUBHOUSE_LIMIT,
 	parseGameBuilds,
 	putPlayerSettingsIfChanged,
@@ -2148,33 +2149,79 @@ async function matchmakeIntoRoom(c: Context<App>) {
 }
 
 /**
- * The authed player's personal dorm instance. Resolves their dorm room — the one they picked
- * through `rooms` `PUT /dormroom/me`, else their provisioned one, created on first access — then backs
- * it with a private `room_instance` carrying its own Photon room id (dorms are isolated
- * from each other). The room's current scene/saved data is re-read each time, so edits
- * show up on the next visit — what persists about a dorm is the ROOM and the scene saved
- * in it, not the session.
+ * Marks this client process as having used its one real dorm join.
  *
- * Every entry mints a NEW instance: the previous session is never reused, so the owner
- * always joins a Photon room nobody has been in before. That is what keeps a re-entry
- * from landing on a session the client can no longer load (the alternating `Code 8700`),
- * and it also keeps each client build in its own session by construction — a dorm isn't
- * private to its owner, so a mixed instance would be a room where each side silently
- * fails to see what the other spawned. The session left behind holds nobody once the
- * owner is elsewhere, and the cron sweep retires it like any other empty instance.
+ * Leaving the dorm and coming back makes the client fail in its asset-bundle step (a
+ * `NullReferenceException` reported as `Unknown error loading room (Code 8700)`), so
+ * every entry after the first is answered the offline dorm. Cleared at login, where a
+ * new process's first join is real again — and no TTL, so a long session never silently
+ * goes back to a join it can no longer load.
+ */
+function dormSceneJoinedKey(accountId: number) {
+	return `dorm:scene-joined:${accountId}`
+}
+
+/** The KV key holding the dorm session a launch minted, for the matchmake that follows it. */
+function dormSceneHandoffKey(accountId: number) {
+	return `dorm:scene-handoff:${accountId}`
+}
+
+/**
+ * The dorm session a launch starts on. Login mints it and leaves it to hand over, because
+ * the `matchmake/dorm` that follows is what the client actually joins — and that join is
+ * the download. A launch is always NEW, so any handoff already there is from a dead process.
+ */
+async function freshLaunchDormInstance(c: Context<App>, accountId: number): Promise<RoomInstance> {
+	await c.env.RECFLARE_PLAYER_SETTINGS.delete(dormSceneHandoffKey(accountId))
+	const instance = await playerDormInstance(c, accountId)
+	if (instance.roomInstanceId > 0) {
+		await c.env.RECFLARE_PLAYER_SETTINGS.put(
+			dormSceneHandoffKey(accountId),
+			String(instance.roomInstanceId)
+		)
+	}
+	return instance
+}
+
+/**
+ * The authed player's personal dorm instance. Resolves their dorm room — the one they picked
+ * through `rooms` `PUT /dormroom/me`, else their provisioned one, created on first access —
+ * then backs it with a private `room_instance` carrying its own Photon room id (dorms are
+ * isolated from each other). The room's current scene/saved data is re-read each time, so
+ * edits show up on the next visit — what persists about a dorm is the ROOM and the scene
+ * saved in it, not the session.
+ *
+ * The first entry of a client process is a REAL session, because that join is the one that
+ * downloads the saved scene; entries after it are the offline dorm. A real session is
+ * always fresh, never a reused Photon room: a dorm isn't private to its owner, so a mixed
+ * instance would be a room where each side silently fails to see what the other spawned.
+ *
+ * This path deliberately does not use the public/shared presence gate
+ * (`getJoinableInstance` / `getSharedPrivateInstance`): the offline return below reads no
+ * presence and no `room_instance`. That gate prevents the `8700` from reusing an empty
+ * PUBLIC/SHARED instance; the dorm's second-entry `8700` is prevented here by `-2`.
  */
 async function playerDormInstance(c: Context<App>, accountId: number): Promise<RoomInstance> {
 	// The dorm the player picked (`rooms` `PUT /dormroom/me`) replaces their provisioned one.
 	const room = await getPlayerDormRoom(c.env.DB, c.env.RECFLARE_PLAYER_SETTINGS, accountId)
 	const f = instanceFieldsFromRoom(room)
+	// A launch's session is handed back exactly once, to the matchmake that follows login:
+	// that join is the download, so it must be the room the client was told about.
+	const handoff = await c.env.RECFLARE_PLAYER_SETTINGS.get(dormSceneHandoffKey(accountId))
+	if (handoff !== null) {
+		await c.env.RECFLARE_PLAYER_SETTINGS.delete(dormSceneHandoffKey(accountId))
+		const stored = await getStoredRoomInstance(c.env.DB, Number.parseInt(handoff, 10))
+		if (stored !== null && stored.roomId === f.roomId) {
+			await c.env.RECFLARE_PLAYER_SETTINGS.put(dormSceneJoinedKey(accountId), '1')
+			return roomInstanceFromRoom(c.env, room, true, stored.roomInstanceId, stored.photonRoomId)
+		}
+	}
+	// Every join after the process's first fails in the client (see `dormSceneJoinedKey`):
+	// `-2` joins no Photon room, so the client loads locally, with the scene it downloaded.
+	if ((await c.env.RECFLARE_PLAYER_SETTINGS.get(dormSceneJoinedKey(accountId))) !== null) {
+		return roomInstanceFromRoom(c.env, room, true, OFFLINE_DORM_INSTANCE_ID, `rec.${f.roomId}`)
+	}
 	const gameVersion = await callerGameVersion(c)
-	// A FRESH Photon session on every entry — no reuse of the previous one.
-	// Re-entering the dorm used to hand back the same instance, and with it the same
-	// Photon room id; the client then alternated between a good join and
-	// "Unknown error loading room (Code 8700)" in `JoinRoomLoadWithPhoton`. A dorm is
-	// private to its owner and nobody else is placed in it by matchmaking, so nothing
-	// depends on the session outliving the visit: only the ROOM and the scene saved in
-	// it persist (re-read above). Sessions left empty are retired by the cron sweep.
 	const instance = await createRoomInstance(c.env.DB, {
 		ownerAccountId: accountId,
 		roomId: f.roomId,
@@ -2188,13 +2235,13 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 		name: f.name,
 		maxCapacity: f.maxCapacity,
 		isPrivate: true,
+		// A dorm types itself `Dormroom`, like its ROOM: serving it `Public` was tried and did
+		// not stop the `Code 8700`, so the data keeps telling the truth.
 		roomInstanceType: f.roomInstanceType,
 		gameVersion,
 	})
-	// Provable in the worker's own logs: one line per session minted, so two dorm entries
-	// for one account show two instance ids and two Photon rooms. Logged here rather than
-	// at each caller, so `/player/login`, `/matchmake/dorm` and `/matchmake/none` all report
-	// a dorm session the same way.
+	// Provable in the worker's own logs: one line per session minted, whichever of
+	// `/player/login`, `/matchmake/dorm` and `/matchmake/none` asked for it.
 	logger.info('dorm instance created', {
 		accountId,
 		roomId: instance.roomId,
@@ -2202,6 +2249,7 @@ async function playerDormInstance(c: Context<App>, accountId: number): Promise<R
 		photonRoomId: instance.photonRoomId,
 		gameVersion: gameVersion ?? '',
 	})
+	await c.env.RECFLARE_PLAYER_SETTINGS.put(dormSceneJoinedKey(accountId), '1')
 	return roomInstanceFromRoom(c.env, room, true, instance.roomInstanceId, instance.photonRoomId)
 }
 
@@ -2334,6 +2382,11 @@ const app = new Hono<App>()
 			const id = await authedId(c)
 			if (id === null) return c.json({ errorCode: 0 })
 
+			// A launch is a NEW client process, so it gets the real dorm session — the join that
+			// downloads the saved scene — whatever an earlier visit left in the scene window.
+			// Every dorm entry that follows in this process is answered `-2`.
+			await c.env.RECFLARE_PLAYER_SETTINGS.delete(dormSceneJoinedKey(id))
+
 			// The one presence read of this route: the lock is recorded INTO it, and the room
 			// it already names decides whether load-in needs a dorm below.
 			const presence = await getPresence<RoomInstance>(c.env.DB, id)
@@ -2365,7 +2418,7 @@ const app = new Hono<App>()
 			// session then; this one is what load-in itself joins.)
 			const previousId = presence?.roomInstance?.roomInstanceId
 			if (previousId === undefined) {
-				await enterRoom(c, id, await playerDormInstance(c, id))
+				await enterRoom(c, id, await freshLaunchDormInstance(c, id))
 			} else {
 				// A login is a NEW session, even when the previous presence is still inside its
 				// 15-minute TTL (the player quit and relaunched quickly). If that presence names
@@ -2387,7 +2440,7 @@ const app = new Hono<App>()
 						'presence named a room instance that no longer exists; launching on a fresh dorm session',
 						{ accountId: id, roomInstanceId: previousId }
 					)
-					await enterRoom(c, id, await playerDormInstance(c, id))
+					await enterRoom(c, id, await freshLaunchDormInstance(c, id))
 					return c.json({ errorCode: 0 })
 				}
 				const room = await getRoomById(c.env.DB, stored.roomId)
@@ -2396,7 +2449,7 @@ const app = new Hono<App>()
 					stored.isPrivate &&
 					(stored.roomInstanceType === RoomInstanceType.Dormroom || room?.IsDorm === true)
 				) {
-					const fresh = await playerDormInstance(c, id)
+					const fresh = await freshLaunchDormInstance(c, id)
 					await enterRoom(c, id, fresh)
 					try {
 						await deleteAbandonedPrivateInstance(c.env.DB, previousId, id)
