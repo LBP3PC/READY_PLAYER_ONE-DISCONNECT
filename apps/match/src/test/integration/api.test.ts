@@ -3696,7 +3696,7 @@ describe('auth-gated endpoints', () => {
 			.bind(
 				JSON.stringify({
 					accountId: 961,
-					roomInstance: { roomInstanceId: -2, roomId: 13, name: '^Orientation' },
+					roomInstance: { roomInstanceId: -2, roomId: 13, photonRoomId: 'rec.13', name: '^Orientation' },
 					statusVisibility: 0,
 					deviceClass: 0,
 					vrMovementMode: 1,
@@ -3725,6 +3725,25 @@ describe('auth-gated endpoints', () => {
 		// Orientation keeps its seed: the client itself holds -2 there, and the heartbeat
 		// must echo that exact id or a new player is bounced out of Orientation.
 		expect(hb.roomInstance).toMatchObject({ roomInstanceId: -2, roomId: 13 })
+
+		// The same seed on the friends' payload and the caller's connection info — the split
+		// is not heartbeat-only.
+		const players = (await (
+			await exports.default.fetch(`${ORIGIN}/player?id=961`)
+		).json()) as Array<{
+			isOnline: boolean
+			roomInstance: { roomInstanceId: number; roomId: number } | null
+		}>
+		expect(players[0]).toMatchObject({
+			isOnline: true,
+			roomInstance: { roomInstanceId: -2, roomId: 13 },
+		})
+		const connection = (await (
+			await exports.default.fetch(`${ORIGIN}/player/connection-info`, {
+				headers: await bearer('961'),
+			})
+		).json()) as { value: { photonRoomId: string } }
+		expect(connection.value.photonRoomId).toBe('rec.13')
 	})
 
 	test('an offline-dorm presence is online with no room on every presence answer', async () => {

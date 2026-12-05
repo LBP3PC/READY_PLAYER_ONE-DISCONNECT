@@ -413,9 +413,10 @@ function playerPayload(
 	readerVersion?: string | null
 ) {
 	const appVersion = presence?.appVersion || callerVersion || GAME_VERSION
-	// A synthetic instance reads as ONLINE with NO ROOM — see presenceRoomInstance. The
-	// player still has a live presence row (isOnline below), they are just standing in a
-	// room the client loads locally, with nothing on this server behind it.
+	// An offline dorm reads as ONLINE with NO ROOM — see presenceRoomInstance. The player
+	// still has a live presence row (isOnline below), they are just standing in a room the
+	// client loads locally, with nothing on this server behind it. Orientation is the
+	// exception: the client itself holds -2 there, so the seed is echoed as-is.
 	const instance = presenceRoomInstance(presence?.roomInstance)
 	return {
 		// The stored row is authoritative — for the caller it was just synced from their
@@ -471,8 +472,9 @@ async function playerConnectionInfo(
 ): Promise<PlayerConnectionInfo> {
 	const apps = photonApps(c.env)
 	const account = await getAccount(c.env.DB, id)
-	// A synthetic (offline) instance is not a session: no Photon room and no voice server,
-	// exactly like a caller in no instance at all (see presenceRoomInstance).
+	// The offline dorm is not a session: no Photon room and no voice server, exactly like a
+	// caller in no instance at all. Orientation keeps its seed (the client holds -2 there) —
+	// see presenceRoomInstance.
 	const instance = presenceRoomInstance(presence?.roomInstance)
 	const roomInstanceId = instance?.roomInstanceId ?? 0
 	const tachyon = tachyonServerFor(
