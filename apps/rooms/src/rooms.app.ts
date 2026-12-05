@@ -62,6 +62,7 @@ import {
 	hasRoomInviteTo,
 	incrementRoomExperience,
 	inviteRoomRole,
+	isOfflineRoomInstanceId,
 	isPickableDorm,
 	isPlayerBannedFromRoom,
 	isRoomOwner,
@@ -501,8 +502,11 @@ async function handlePhotonAccessToken(c: Context<App>) {
 		typeof instance?.subRoomId === 'number'
 			? await getSubRoomPermissions(c.env.DB, instance.subRoomId)
 			: []
+	const instanceId = isOfflineRoomInstanceId(instance?.roomInstanceId)
+		? null
+		: (instance?.roomInstanceId ?? null)
 	return c.json(
-		photonAccessToken(accountId, instance?.roomInstanceId ?? null, role, overrides, room ? canManageRoom(room, accountId) : false)
+		photonAccessToken(accountId, instanceId, role, overrides, room ? canManageRoom(room, accountId) : false)
 	)
 }
 

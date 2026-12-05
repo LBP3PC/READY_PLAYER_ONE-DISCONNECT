@@ -3718,8 +3718,122 @@ describe('auth-gated endpoints', () => {
 			})
 		).json()) as { roomInstance: { roomInstanceId: number } | null; isOnline: boolean }
 		expect(hb.isOnline).toBe(true)
-		expect(hb.roomInstance?.roomInstanceId).toBe(-2)
+			// The offline dorm is a server-side marker, not a room: the 2023 client is in sync
+		// only with roomInstance null (answered -2 before the presence fix).
+		expect(hb.roomInstance).toBeNull()
 	})
+
+	test('an offline-dorm presence is online with no room on every presence answer', async () => {
+		const offlineId = 9760
+		const followerId = 9761
+		await env.DB.batch([
+			env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)').bind(
+				JSON.stringify({ accountId: offlineId, username: 'OfflineDorm' })
+			),
+			env.DB.prepare('INSERT OR IGNORE INTO account (data) VALUES (?1)').bind(
+				JSON.stringify({ accountId: followerId, username: 'Follower' })
+			),
+			env.DB.prepare(
+				'INSERT OR IGNORE INTO relationship (requester_id, target_id, relationship_type) VALUES (?1, ?2, 3)'
+			).bind(followerId, offlineId),
+			env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)').bind(
+				JSON.stringify({
+					accountId: offlineId,
+					roomInstance: {
+						roomInstanceId: -2,
+						roomId: 52,
+						subRoomId: 64,
+						photonRoomId: 'rec.52',
+						roomInstanceType: 2,
+						isPrivate: true,
+						playerIds: [],
+						name: "OfflineDorm's Dorm",
+						maxCapacity: 4,
+					},
+					statusVisibility: 0,
+					deviceClass: 2,
+					vrMovementMode: 1,
+					platform: 0,
+					appVersion: GAME_VERSION,
+					expiresAt: nowSeconds() + 900,
+				})
+			),
+		])
+		try {
+			const heartbeat = async () =>
+				(await (
+					await exports.default.fetch(`${ORIGIN}/player/heartbeat`, {
+						method: 'POST',
+						headers: await bearer(String(offlineId)),
+					})
+				).json()) as { roomInstance: { roomInstanceId: number } | null; isOnline: boolean }
+
+			// The 2023 client keeps its own offline instance (-1) and is in sync only with
+			// `roomInstance: null`; echoing the server sentinel -2 logged out-of-sync every
+			// beat (observed live, 2026-12-05).
+			const before = await heartbeat()
+			expect(before).toMatchObject({ isOnline: true, roomInstance: null })
+
+			// Friends see the same thing: online, in no joinable room.
+			const players = (await (
+				await exports.default.fetch(`${ORIGIN}/player?id=${offlineId}`)
+			).json()) as Array<{ isOnline: boolean; roomInstance: unknown }>
+			expect(players[0]).toMatchObject({ isOnline: true, roomInstance: null })
+
+			// No Photon room and no session behind it.
+			const connection = (await (
+				await exports.default.fetch(`${ORIGIN}/player/connection-info`, {
+					headers: await bearer(String(offlineId)),
+				})
+			).json()) as { value: { photonRoomId: string } }
+			expect(connection.value.photonRoomId).toBe('')
+
+			// Following them is not a way into a room that does not exist.
+			const follow = await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/player/${offlineId}`, {
+					method: 'POST',
+					headers: await bearer(String(followerId)),
+				})
+			).json()
+			expect(follow).toEqual(refused(20))
+			const followV2 = (await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/v2/player/${offlineId}`, {
+					method: 'POST',
+					headers: await bearer(String(followerId)),
+				})
+			).json()) as { ErrorCode: number; RoomInstance: unknown }
+			expect(followV2).toMatchObject({ ErrorCode: 2, RoomInstance: null })
+
+			// `/matchmake/none` treats the sentinel like no session at all and mints the
+			// personal dorm — never re-answering -2.
+			const none = (await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/none`, {
+					method: 'POST',
+					headers: await bearer(String(offlineId)),
+				})
+			).json()) as { errorCode: number; roomInstance: { roomInstanceId: number } | null }
+			expect(none.errorCode).toBe(0)
+			expect(none.roomInstance?.roomInstanceId).toBeGreaterThan(0)
+
+			// The next heartbeat serves the repaired session, still online.
+			const after = await heartbeat()
+			expect(after.isOnline).toBe(true)
+			expect(after.roomInstance?.roomInstanceId).toBe(none.roomInstance?.roomInstanceId)
+		} finally {
+			await env.DB.prepare('DELETE FROM presence WHERE account_id IN (?1, ?2)')
+				.bind(offlineId, followerId)
+				.run()
+			await env.DB.prepare(
+				'DELETE FROM relationship WHERE requester_id = ?1 AND target_id = ?2'
+			)
+				.bind(followerId, offlineId)
+				.run()
+			await env.DB.prepare('DELETE FROM room_instance WHERE owner_account_id = ?1')
+				.bind(offlineId)
+				.run()
+		}
+	})
+
 
 	test('GET /player?id reports stored presence per id', async () => {
 		await exports.default.fetch(`${ORIGIN}/matchmake/dorm`, {

@@ -42,6 +42,7 @@ import {
 	InviteMode,
 	isClubMember,
 	isMatchmakingPolicy,
+	isOfflineRoomInstanceId,
 	isPlayerBannedFromRoom,
 	isPlayerDorm,
 	isRolloutGameVersion,
@@ -65,6 +66,7 @@ import {
 	setRoomInstanceMatchmakingPolicy,
 	setRoomInstancePrivate,
 	subRoomDataBlob,
+	visibleRoomInstance,
 	writeAuditLog,
 } from '@repo/domain'
 import {
@@ -410,6 +412,10 @@ function playerPayload(
 	readerVersion?: string | null
 ) {
 	const appVersion = presence?.appVersion || callerVersion || GAME_VERSION
+	// A synthetic instance reads as ONLINE with NO ROOM — see isOfflineRoomInstanceId. The
+	// player still has a live presence row (isOnline below), they are just standing in a
+	// room the client loads locally, with nothing on this server behind it.
+	const instance = visibleRoomInstance(presence?.roomInstance)
 	return {
 		// The stored row is authoritative — for the caller it was just synced from their
 		// token. `callerVersion` only covers there being no row at all (the caller isn't in a
@@ -428,16 +434,14 @@ function playerPayload(
 		// `isPrivate` / `isInProgress` sortent en 0/1. Le client relit la réponse en types
 		// stricts : la présence devenait illisible et il la déclarait « out-of-sync » à chaque
 		// battement — observé exactement à partir du kick au dortoir, et nulle part ailleurs.
-		roomInstance: presence?.roomInstance
+		roomInstance: instance
 			? {
-					...presence.roomInstance,
-					isFull: Boolean(presence.roomInstance.isFull),
-					isPrivate: Boolean(presence.roomInstance.isPrivate),
-					isInProgress: Boolean(presence.roomInstance.isInProgress),
-					EncryptVoiceChat: Boolean(presence.roomInstance.EncryptVoiceChat),
-					playerIds: Array.isArray(presence.roomInstance.playerIds)
-						? presence.roomInstance.playerIds
-						: [],
+					...instance,
+					isFull: Boolean(instance.isFull),
+					isPrivate: Boolean(instance.isPrivate),
+					isInProgress: Boolean(instance.isInProgress),
+					EncryptVoiceChat: Boolean(instance.EncryptVoiceChat),
+					playerIds: Array.isArray(instance.playerIds) ? instance.playerIds : [],
 				}
 			: null,
 		statusVisibility: presence?.statusVisibility ?? 0,
@@ -466,7 +470,10 @@ async function playerConnectionInfo(
 ): Promise<PlayerConnectionInfo> {
 	const apps = photonApps(c.env)
 	const account = await getAccount(c.env.DB, id)
-	const roomInstanceId = presence?.roomInstance?.roomInstanceId ?? 0
+	// A synthetic instance has no session to put on a voice server or in a Photon room, so
+	// it resolves like “no instance at all”.
+	const rawInstanceId = presence?.roomInstance?.roomInstanceId ?? 0
+	const roomInstanceId = isOfflineRoomInstanceId(rawInstanceId) ? 0 : rawInstanceId
 	const tachyon = tachyonServerFor(
 		tachyonPoolFor(c.env, {
 			isSandbox: account?.isSandbox === true,
@@ -490,7 +497,7 @@ async function playerConnectionInfo(
 	return {
 		photonAuthToken,
 		...apps,
-		photonRoomId: presence?.roomInstance?.photonRoomId ?? '',
+		photonRoomId: roomInstanceId === 0 ? '' : (presence?.roomInstance?.photonRoomId ?? ''),
 		voiceConnectionInfo: tachyon.hostPort,
 		voiceServerId: tachyon.serverId,
 		experiments: PHOTON_EXPERIMENTS,
@@ -895,7 +902,7 @@ async function notifyFriendsPresence(env: Env, playerId: number): Promise<void> 
 			NotificationType.SubscriptionUpdatePresence,
 			presenceUpdateMessage(
 				playerId,
-				presence?.roomInstance ?? null,
+				visibleRoomInstance(presence?.roomInstance),
 				presence?.appVersion,
 				presence?.statusVisibility
 			)
@@ -918,7 +925,7 @@ async function notifyFriendsPresence(env: Env, playerId: number): Promise<void> 
 async function notifySelfPresence(env: Env, playerId: number): Promise<void> {
 	try {
 		const presence = await getPresence<RoomInstance>(env.DB, playerId)
-		const instance = presence?.roomInstance ?? null
+		const instance = visibleRoomInstance(presence?.roomInstance)
 		await env.RECFLARE_NOTIFICATIONS_HUB.getByName(HUB_INSTANCE).notifyPlayersEphemeral(
 			[playerId],
 			NotificationType.SubscriptionUpdatePresence,
@@ -3213,7 +3220,7 @@ const app = new Hono<App>()
 
 			// The instance the friend is currently in, straight off their presence row.
 			const targetPresence = await getPresence<RoomInstance>(c.env.DB, targetId)
-			const instance = targetPresence?.roomInstance ?? null
+			const instance = visibleRoomInstance(targetPresence?.roomInstance)
 			if (!instance) return matchmakeResult(c, NO_SUCH_ROOM, null)
 
 			// This path hands out a Photon room id without going through
@@ -3357,7 +3364,7 @@ const app = new Hono<App>()
 			// Where the target is NOW, straight off their presence row — not an invite's
 			// stored RoomId, which records where they were when they sent it.
 			const targetPresence = await getPresence<RoomInstance>(c.env.DB, targetId)
-			const instance = targetPresence?.roomInstance ?? null
+			const instance = visibleRoomInstance(targetPresence?.roomInstance)
 			if (!instance) {
 				logger.info('v2 player matchmake refused: target is not in a room', { targetId, id })
 				return matchmakeResult(c, MatchmakingErrorCode.PlayerNotOnline, null)
@@ -3518,7 +3525,7 @@ const app = new Hono<App>()
 			// Where the inviter is NOW. An inviter who has left (or whose presence lapsed) has
 			// nothing to join, which is what PlayerNotOnline says.
 			const inviterPresence = await getPresence<RoomInstance>(c.env.DB, invite.FromPlayerId)
-			const instance = inviterPresence?.roomInstance ?? null
+			const instance = visibleRoomInstance(inviterPresence?.roomInstance)
 			if (!instance) {
 				logger.info('invite matchmake refused: inviter is not in a room', {
 					inviteId,
@@ -3853,6 +3860,10 @@ const app = new Hono<App>()
 			// the instance a stale presence row names would walk them back into a public room.
 			const presence = c.get('bannedToDorm') ? null : await getPresence<RoomInstance>(c.env.DB, id)
 			let current = presence?.roomInstance ?? null
+			// A synthetic (offline dorm / Orientation) row carries no session to re-commit:
+			// treat it like no presence at all and mint the personal dorm below, rather than
+			// writing the negative sentinel back as a room (the out-of-sync loop).
+			if (current && !visibleRoomInstance(current)) current = null
 			// A presence row can outlive the instance it names: the cron sweep deletes empty
 			// instances, while the row itself lives on under its own TTL (the heartbeat keeps
 			// rewriting it). Answering that id hands the client a Photon room nobody hosts, which
@@ -3982,7 +3993,10 @@ const app = new Hono<App>()
 			// game server than the rest of their session.
 			// The presence may name an instance the sweep has since deleted (see
 			// instanceOrFreshSession): repair it before serving its Photon room.
-			const current = await instanceOrFreshSession(c, id, presence?.roomInstance)
+			const repaired = await instanceOrFreshSession(c, id, presence?.roomInstance)
+			// A synthetic (offline) instance is not a session: no Photon room and no voice
+			// server, exactly like a caller in no instance at all.
+			const current = visibleRoomInstance(repaired)
 			let roomInstanceId = current?.roomInstanceId ?? 0
 			let photonRoomId = current?.photonRoomId ?? ''
 			if (!photonRoomId) {
@@ -4156,7 +4170,10 @@ const app = new Hono<App>()
 				id,
 				toPlayerId,
 				{
-					instanceId: roomInstanceIdStr,
+					// A synthetic id names no session; a recipient client must not be told to
+					// join `-2` (the out-of-sync loop, one hop later). Unknown POSITIVE ids still
+					// pass through, as the reference does.
+					instanceId: isOfflineRoomInstanceId(roomInstanceId) ? '' : roomInstanceIdStr,
 					roomId,
 					name: instance?.name ?? '',
 					inviteId: invite.RoomInviteId,

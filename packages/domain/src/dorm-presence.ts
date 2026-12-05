@@ -28,12 +28,40 @@ import type { SubRoom } from './rooms-db'
  * The sentinel `roomInstanceId` for a room the client is in WITHOUT a live session — what
  * `auth` seeds Orientation with, and what a kicked player's dorm carries.
  *
- * It must be this exact value on the wire: the heartbeat echoes the id back, and a client
- * whose presence names an instance it isn't in treats presence as out of sync and bounces the
- * player to the dorm — the second load this whole helper exists to avoid. `match` also reads
- * it directly, leaving a logout that still points at -2 alone.
+ * Server-side marker only: it tells `auth`/`match` that there is no `room_instance` row, and
+ * a logout that still points at it must be left alone. It must NEVER ride the presence wire as
+ * a room: the 2023 client keeps its own offline instance (-1) and is in sync only with
+ * `roomInstance: null` (see {@link visibleRoomInstance}).
  */
 export const OFFLINE_DORM_INSTANCE_ID = -2
+
+/**
+ * Whether an instance id names a SYNTHETIC instance — a room the client stands in with no
+ * session behind it: the offline dorm `dorm-presence` writes (-2) and the Orientation seed
+ * `auth` writes (-2). There is no `room_instance` row, no Photon room and nobody to join.
+ *
+ * It must never ride the presence wire as a room. The 2023 client keeps its own offline
+ * instance (-1) and treats a heartbeat as in sync ONLY when the server answers
+ * `roomInstance: null` (RecNet.Runtime/RecNet/Matchmaking, decompiled); echoing the sentinel
+ * back made every heartbeat log “local presence is out-of-sync” (observed live 2026-12-05).
+ * Every presence reader that answers a client — `match` heartbeat/`/player`/connection info,
+ * `rooms` photon access token — maps a synthetic id to “no room”.
+ */
+export function isOfflineRoomInstanceId(id: number | null | undefined): boolean {
+	return typeof id === 'number' && id < 0
+}
+
+/**
+ * The instance a presence row may be shown as, or null when it names none. The ONE
+ * projection every presence answer should use: a real session is served as-is, a
+ * synthetic/offline row becomes “online, no room”. Copying the condition per route is
+ * how `/player/connection-info` kept leaking a `rec.<roomId>` placeholder.
+ */
+export function visibleRoomInstance<T extends { roomInstanceId: number }>(
+	instance: T | null | undefined
+): T | null {
+	return instance && !isOfflineRoomInstanceId(instance.roomInstanceId) ? instance : null
+}
 
 /** The instance shape a presence row carries — what `match` writes and `/matchmake/none` serves. */
 export interface PresenceRoomInstance {

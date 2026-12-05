@@ -101,6 +101,27 @@ describe('rooms endpoints', () => {
 		])
 	})
 
+	it('GET /photon_access_token answers null for an offline-dorm presence, never the -2 sentinel', async () => {
+		await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 999,
+					roomInstance: { roomInstanceId: -2, roomId: 13, name: '^Orientation' },
+					expiresAt: Math.floor(Date.now() / 1000) + 900,
+				})
+			)
+			.run()
+		try {
+			const res = await SELF.fetch(`${ORIGIN}/photon_access_token`, { headers: await bearer('999') })
+			expect(res.status).toBe(200)
+			const body = (await res.json()) as { RoomInstanceId: number | null }
+			// -2 is “online with no room”: the client must never be handed a negative id.
+			expect(body.RoomInstanceId).toBeNull()
+		} finally {
+			await env.DB.prepare('DELETE FROM presence WHERE account_id = 999').run()
+		}
+	})
+
 	it('GET /photon_access_token gives the room’s MANAGERS every build permission', async () => {
 		// Room 2 is account 1's, with account 2 a co-owner (Role 30).
 		const tableFor = async (accountId: number) => {
