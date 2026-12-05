@@ -29,26 +29,29 @@ import type { SubRoom } from './rooms-db'
  * `auth` seeds Orientation with, and what a kicked player's dorm carries.
  *
  * Server-side marker only: it tells `auth`/`match` that there is no `room_instance` row, and
- * a logout that still points at it must be left alone. It must NEVER ride the presence wire as
+ * a logout that still points at it must be left alone. A presence DTO must never carry it as
  * a room: the 2023 client keeps its own offline instance (-1) and is in sync only with
- * `roomInstance: null` (see {@link visibleRoomInstance}).
+ * `roomInstance: null` (see {@link visibleRoomInstance}). The matchmake channel is the
+ * deliberate exception — `/matchmake/none` and `/matchmake/dorm` answer -2 so the client loads
+ * the dorm locally; the heartbeat and `/player` project that same row to null.
  */
 export const OFFLINE_DORM_INSTANCE_ID = -2
 
 /**
- * Whether an instance id names a SYNTHETIC instance — a room the client stands in with no
- * session behind it: the offline dorm `dorm-presence` writes (-2) and the Orientation seed
- * `auth` writes (-2). There is no `room_instance` row, no Photon room and nobody to join.
+ * Whether an instance id names no session at all — a SYNTHETIC instance, or the protocol’s
+ * zero (“not in an instance”). Real `room_instance` ids are positive. The offline dorm
+ * `dorm-presence` writes (-2), the Orientation seed `auth` writes (-2), and a caller with no
+ * instance resolves to 0. There is no `room_instance` row, no Photon room and nobody to join.
  *
- * It must never ride the presence wire as a room. The 2023 client keeps its own offline
+ * It must never ride a presence DTO as a room. The 2023 client keeps its own offline
  * instance (-1) and treats a heartbeat as in sync ONLY when the server answers
  * `roomInstance: null` (RecNet.Runtime/RecNet/Matchmaking, decompiled); echoing the sentinel
  * back made every heartbeat log “local presence is out-of-sync” (observed live 2026-12-05).
- * Every presence reader that answers a client — `match` heartbeat/`/player`/connection info,
+ * Every presence DTO that answers a client — `match` heartbeat/`/player`/connection info,
  * `rooms` photon access token — maps a synthetic id to “no room”.
  */
 export function isOfflineRoomInstanceId(id: number | null | undefined): boolean {
-	return typeof id === 'number' && id < 0
+	return typeof id === 'number' && id <= 0
 }
 
 /**

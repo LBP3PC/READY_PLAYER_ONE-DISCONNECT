@@ -13,6 +13,7 @@ import {
 	AUDIT_LOG_SCHEMA_DDL,
 	countPlayersInInstance,
 	createRoomInstance,
+	createRoomInvite,
 	EMPTY_INSTANCE_GRACE_SECONDS,
 	GAME_VERSION,
 	getPresence,
@@ -3804,8 +3805,23 @@ describe('auth-gated endpoints', () => {
 			).json()) as { ErrorCode: number; RoomInstance: unknown }
 			expect(followV2).toMatchObject({ ErrorCode: 2, RoomInstance: null })
 
-			// `/matchmake/none` treats the sentinel like no session at all and mints the
-			// personal dorm — never re-answering -2.
+			// An invite from a synthetic presence names no session either: redeeming it is
+			// PlayerNotOnline, never a join into -2.
+			const invite = await createRoomInvite(env.DB, offlineId, followerId, 2)
+			expect(invite).not.toBeNull()
+			const redeem = (await (
+				await exports.default.fetch(`${ORIGIN}/matchmake/invite/${invite!.RoomInviteId}`, {
+					method: 'POST',
+					headers: await bearer(String(followerId)),
+				})
+			).json()) as { ErrorCode: number; RoomInstance: unknown }
+			expect(redeem).toMatchObject({ ErrorCode: 2, RoomInstance: null })
+
+			// `/matchmake/none` is the client's "stay put" call: a synthetic Orientation
+			// presence is answered as-is (the client loads Orientation locally), not warped
+			// into the personal dorm.
+			const hub = () => env.RECFLARE_NOTIFICATIONS_HUB.getByName('global')
+			await hub().fetch('http://do/all', { method: 'DELETE' })
 			const none = (await (
 				await exports.default.fetch(`${ORIGIN}/matchmake/none`, {
 					method: 'POST',
@@ -3813,12 +3829,24 @@ describe('auth-gated endpoints', () => {
 				})
 			).json()) as { errorCode: number; roomInstance: { roomInstanceId: number } | null }
 			expect(none.errorCode).toBe(0)
-			expect(none.roomInstance?.roomInstanceId).toBeGreaterThan(0)
+			expect(none.roomInstance?.roomInstanceId).toBe(-2)
 
-			// The next heartbeat serves the repaired session, still online.
+			// The friend push describes the same row: online, but with no joinable room.
+			const batches = (await (await hub().fetch('http://do/all')).json()) as Array<{
+				playerIds: number[]
+				data: { playerId: number; isOnline: boolean; roomInstance: unknown }
+			}>
+			expect(batches).toHaveLength(1)
+			expect(batches[0].playerIds).toEqual([followerId])
+			expect(batches[0].data).toMatchObject({
+				playerId: offlineId,
+				isOnline: true,
+				roomInstance: null,
+			})
+
+			// The heartbeat still projects the row to null, so the client stays in sync.
 			const after = await heartbeat()
-			expect(after.isOnline).toBe(true)
-			expect(after.roomInstance?.roomInstanceId).toBe(none.roomInstance?.roomInstanceId)
+			expect(after).toMatchObject({ isOnline: true, roomInstance: null })
 		} finally {
 			await env.DB.prepare('DELETE FROM presence WHERE account_id IN (?1, ?2)')
 				.bind(offlineId, followerId)
@@ -4323,6 +4351,21 @@ describe('auth-gated endpoints', () => {
 		})
 		expect(notes[0].data.Id).toBeGreaterThan(0)
 		expect(typeof notes[0].data.SentTime).toBe('string')
+
+		// A synthetic instance id in the body names no session: the frame must not tell the
+		// invitee to join `-2`.
+		await reset()
+		const synthetic = await invite('playerId=154&roomInstanceId=-2', '42')
+		expect(synthetic.status).toBe(200)
+		const syntheticNotes = await sent()
+		expect(syntheticNotes).toHaveLength(1)
+		expect(syntheticNotes[0].data).toMatchObject({
+			FromPlayerId: 42,
+			ToPlayerId: 154,
+			Type: 0,
+			Data: '',
+		})
+		expect(syntheticNotes[0].data.RoomId ?? null).toBeNull()
 
 		// A missing token is a 401 and a missing/zero/non-numeric playerId a 400 — and
 		// none of them push a notification.

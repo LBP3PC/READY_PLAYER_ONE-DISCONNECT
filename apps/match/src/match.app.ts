@@ -470,10 +470,10 @@ async function playerConnectionInfo(
 ): Promise<PlayerConnectionInfo> {
 	const apps = photonApps(c.env)
 	const account = await getAccount(c.env.DB, id)
-	// A synthetic instance has no session to put on a voice server or in a Photon room, so
-	// it resolves like “no instance at all”.
-	const rawInstanceId = presence?.roomInstance?.roomInstanceId ?? 0
-	const roomInstanceId = isOfflineRoomInstanceId(rawInstanceId) ? 0 : rawInstanceId
+	// A synthetic (offline) instance is not a session: no Photon room and no voice server,
+	// exactly like a caller in no instance at all (see visibleRoomInstance).
+	const instance = visibleRoomInstance(presence?.roomInstance)
+	const roomInstanceId = instance?.roomInstanceId ?? 0
 	const tachyon = tachyonServerFor(
 		tachyonPoolFor(c.env, {
 			isSandbox: account?.isSandbox === true,
@@ -497,7 +497,7 @@ async function playerConnectionInfo(
 	return {
 		photonAuthToken,
 		...apps,
-		photonRoomId: roomInstanceId === 0 ? '' : (presence?.roomInstance?.photonRoomId ?? ''),
+		photonRoomId: instance?.photonRoomId ?? '',
 		voiceConnectionInfo: tachyon.hostPort,
 		voiceServerId: tachyon.serverId,
 		experiments: PHOTON_EXPERIMENTS,
@@ -854,7 +854,9 @@ function redactInstanceForPresence(instance: RoomInstance) {
 /**
  * The SubscriptionUpdatePresence message a friend receives when the player changes rooms:
  * a presence snapshot of who, and the redacted instance they're now in (null when in no
- * room → `isOnline` false). `statusVisibility` follows the saved preference so clients
+ * room). `isOnline` follows the presence ROW, not the instance: a player in the offline
+ * dorm is online with no joinable room, and must not be pushed to friends as offline.
+ * `statusVisibility` follows the saved preference so clients
  * apply their native visibility rules. `appVersion` is the subject's own build (from their presence
  * row) and MUST be a string — the client's presence DTO reads it with a string reader, and
  * a numeric value aborts the whole SignalR frame ("expected String Begin Token"), dropping
@@ -864,7 +866,8 @@ function presenceUpdateMessage(
 	playerId: number,
 	instance: RoomInstance | null,
 	appVersion?: string | null,
-	statusVisibility = 0
+	statusVisibility = 0,
+	isOnline = instance != null
 ) {
 	return {
 		playerId,
@@ -872,7 +875,7 @@ function presenceUpdateMessage(
 		deviceClass: 0,
 		vrMovementMode: 0,
 		roomInstance: instance ? redactInstanceForPresence(instance) : null,
-		isOnline: instance != null,
+		isOnline,
 		// The build the SUBJECT is running, off the presence row their own token wrote —
 		// this frame describes them to their friends, so GAME_VERSION would report this
 		// server's build as theirs.
@@ -904,7 +907,8 @@ async function notifyFriendsPresence(env: Env, playerId: number): Promise<void> 
 				playerId,
 				visibleRoomInstance(presence?.roomInstance),
 				presence?.appVersion,
-				presence?.statusVisibility
+				presence?.statusVisibility,
+				presence != null
 			)
 		)
 	} catch (err) {
@@ -934,7 +938,8 @@ async function notifySelfPresence(env: Env, playerId: number): Promise<void> {
 					playerId,
 					instance,
 					presence?.appVersion,
-					presence?.statusVisibility
+					presence?.statusVisibility,
+					presence != null
 				),
 				roomInstance: instance,
 			}
@@ -3860,10 +3865,6 @@ const app = new Hono<App>()
 			// the instance a stale presence row names would walk them back into a public room.
 			const presence = c.get('bannedToDorm') ? null : await getPresence<RoomInstance>(c.env.DB, id)
 			let current = presence?.roomInstance ?? null
-			// A synthetic (offline dorm / Orientation) row carries no session to re-commit:
-			// treat it like no presence at all and mint the personal dorm below, rather than
-			// writing the negative sentinel back as a room (the out-of-sync loop).
-			if (current && !visibleRoomInstance(current)) current = null
 			// A presence row can outlive the instance it names: the cron sweep deletes empty
 			// instances, while the row itself lives on under its own TTL (the heartbeat keeps
 			// rewriting it). Answering that id hands the client a Photon room nobody hosts, which
