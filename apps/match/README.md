@@ -85,9 +85,11 @@ Several behaviours are load-bearing and reverse-engineered from the client:
   so the join search excludes the caller's current instance.
 - **Subrooms are separate places.** Joining one must never land you in an instance of
   another, so instance reuse is scoped to the exact `(roomId, subRoomId)`.
-- **The dorm is a single stable instance** with a constant Photon room id, returned
-  identically by every dorm entry point and the heartbeat, so the client's whole-instance
-  presence check never reads out-of-sync.
+- **The dorm is a single stable instance** with a constant Photon room id. The matchmake
+  entries answer its sentinel `-2`, but presence DTOs (heartbeat, `/player`) serve it as
+  `roomInstance: null`: the 2023 client holds its own offline instance there and reads `-2`
+  as out-of-sync. Orientation (room 13) is the exception — the client holds `-2` itself, so
+  its heartbeat keeps the seed.
 - **Two dorm keywords:** `goto/room/dormroom` and `matchmake/dorm` — different spellings
   the 2023 client uses for the same destination.
 - **`matchmake/none` preserves existing presence** (it's how the client establishes the

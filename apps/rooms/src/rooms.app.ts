@@ -62,7 +62,7 @@ import {
 	hasRoomInviteTo,
 	incrementRoomExperience,
 	inviteRoomRole,
-	isOfflineRoomInstanceId,
+	presenceRoomInstance,
 	isPickableDorm,
 	isPlayerBannedFromRoom,
 	isRoomOwner,
@@ -502,11 +502,11 @@ async function handlePhotonAccessToken(c: Context<App>) {
 		typeof instance?.subRoomId === 'number'
 			? await getSubRoomPermissions(c.env.DB, instance.subRoomId)
 			: []
-	const instanceId = isOfflineRoomInstanceId(instance?.roomInstanceId)
-		? null
-		: (instance?.roomInstanceId ?? null)
+	// Orientation keeps its -2 (the client holds that id there); the offline dorm has no
+	// session and is served as null.
+	const visible = presenceRoomInstance(instance)
 	return c.json(
-		photonAccessToken(accountId, instanceId, role, overrides, room ? canManageRoom(room, accountId) : false)
+		photonAccessToken(accountId, visible?.roomInstanceId ?? null, role, overrides, room ? canManageRoom(room, accountId) : false)
 	)
 }
 

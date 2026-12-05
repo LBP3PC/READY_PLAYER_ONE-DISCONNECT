@@ -29,13 +29,16 @@ import type { SubRoom } from './rooms-db'
  * `auth` seeds Orientation with, and what a kicked player's dorm carries.
  *
  * Server-side marker only: it tells `auth`/`match` that there is no `room_instance` row, and
- * a logout that still points at it must be left alone. A presence DTO must never carry it as
- * a room: the 2023 client keeps its own offline instance (-1) and is in sync only with
- * `roomInstance: null` (see {@link visibleRoomInstance}). The matchmake channel is the
- * deliberate exception — `/matchmake/none` and `/matchmake/dorm` answer -2 so the client loads
- * the dorm locally; the heartbeat and `/player` project that same row to null.
+ * a logout that still points at it must be left alone. A presence DTO must not carry it as a
+ * room EXCEPT the Orientation seed (room 13), which the client itself holds as -2; every
+ * other synthetic (the offline dorm, or 0) is served as `roomInstance: null`. The matchmake
+ * channel also answers -2 so the client loads the room locally. See
+ * {@link presenceRoomInstance} and {@link joinableRoomInstance}.
  */
 export const OFFLINE_DORM_INSTANCE_ID = -2
+
+/** The room the client loads locally for a new player — the Orientation flow. */
+export const ORIENTATION_ROOM_ID = 13
 
 /**
  * Whether an instance id names no session at all — a SYNTHETIC instance, or the protocol’s
@@ -43,24 +46,48 @@ export const OFFLINE_DORM_INSTANCE_ID = -2
  * `dorm-presence` writes (-2), the Orientation seed `auth` writes (-2), and a caller with no
  * instance resolves to 0. There is no `room_instance` row, no Photon room and nobody to join.
  *
- * It must never ride a presence DTO as a room. The 2023 client keeps its own offline
- * instance (-1) and treats a heartbeat as in sync ONLY when the server answers
- * `roomInstance: null` (RecNet.Runtime/RecNet/Matchmaking, decompiled); echoing the sentinel
- * back made every heartbeat log “local presence is out-of-sync” (observed live 2026-12-05).
- * Every presence DTO that answers a client — `match` heartbeat/`/player`/connection info,
- * `rooms` photon access token — maps a synthetic id to “no room”.
+ * A presence DTO must not carry one as a room, with the Orientation exception below: the
+ * 2023 client holds -2 itself in Orientation, but holds its own offline instance elsewhere
+ * and treats a heartbeat as in sync ONLY with `roomInstance: null` (RecNet.Runtime/RecNet/
+ * Matchmaking, decompiled); echoing -2 for the dorm made every beat log “local presence is
+ * out-of-sync” (observed live 2026-12-05).
  */
 export function isOfflineRoomInstanceId(id: number | null | undefined): boolean {
-	return typeof id === 'number' && id <= 0
+	return typeof id !== 'number' || id <= 0
 }
 
 /**
- * The instance a presence row may be shown as, or null when it names none. The ONE
- * projection every presence answer should use: a real session is served as-is, a
- * synthetic/offline row becomes “online, no room”. Copying the condition per route is
- * how `/player/connection-info` kept leaking a `rec.<roomId>` placeholder.
+ * Whether a presence instance is the Orientation seed — room 13 loaded locally with the
+ * sentinel id. The 2023 client itself holds -2 while in Orientation, so this one synthetic
+ * must be echoed back; an offline dorm (any other room) is served as no room.
  */
-export function visibleRoomInstance<T extends { roomInstanceId: number }>(
+export function isOrientationInstance(
+	instance: { roomInstanceId?: number; roomId?: number } | null | undefined
+): boolean {
+	return (
+		instance?.roomInstanceId === OFFLINE_DORM_INSTANCE_ID &&
+		instance.roomId === ORIENTATION_ROOM_ID
+	)
+}
+
+/**
+ * The instance a presence DTO may show. Orientation keeps its seed (the client holds -2
+ * there); every other non-positive id becomes “online, no room”. Use this for the heartbeat,
+ * `/player`, friend pushes and connection info.
+ */
+export function presenceRoomInstance<T extends { roomInstanceId?: number; roomId?: number }>(
+	instance: T | null | undefined
+): T | null {
+	if (!instance) return null
+	if (!isOfflineRoomInstanceId(instance.roomInstanceId)) return instance
+	return isOrientationInstance(instance) ? instance : null
+}
+
+/**
+ * The instance a JOIN may target. Every synthetic id names no session, Orientation
+ * included; only a real positive `room_instance` is joinable.
+ */
+export function joinableRoomInstance<T extends { roomInstanceId: number }>(
 	instance: T | null | undefined
 ): T | null {
 	return instance && !isOfflineRoomInstanceId(instance.roomInstanceId) ? instance : null

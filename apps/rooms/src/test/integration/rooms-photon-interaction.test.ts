@@ -106,7 +106,7 @@ describe('rooms endpoints', () => {
 			.bind(
 				JSON.stringify({
 					accountId: 999,
-					roomInstance: { roomInstanceId: -2, roomId: 13, name: '^Orientation' },
+					roomInstance: { roomInstanceId: -2, roomId: 52, photonRoomId: 'rec.52', name: "@Tester's Dorm" },
 					expiresAt: Math.floor(Date.now() / 1000) + 900,
 				})
 			)
@@ -115,10 +115,31 @@ describe('rooms endpoints', () => {
 			const res = await SELF.fetch(`${ORIGIN}/photon_access_token`, { headers: await bearer('999') })
 			expect(res.status).toBe(200)
 			const body = (await res.json()) as { RoomInstanceId: number | null }
-			// -2 is “online with no room”: the client must never be handed a negative id.
+			// The offline dorm is “online with no room”: never hand the client a negative id.
 			expect(body.RoomInstanceId).toBeNull()
 		} finally {
 			await env.DB.prepare('DELETE FROM presence WHERE account_id = 999').run()
+		}
+	})
+
+	it('GET /photon_access_token keeps the Orientation seed, which the client holds locally', async () => {
+		await env.DB.prepare('INSERT OR REPLACE INTO presence (data) VALUES (?1)')
+			.bind(
+				JSON.stringify({
+					accountId: 998,
+					roomInstance: { roomInstanceId: -2, roomId: 13, name: '^Orientation' },
+					expiresAt: Math.floor(Date.now() / 1000) + 900,
+				})
+			)
+			.run()
+		try {
+			const res = await SELF.fetch(`${ORIGIN}/photon_access_token`, { headers: await bearer('998') })
+			expect(res.status).toBe(200)
+			const body = (await res.json()) as { RoomInstanceId: number | null }
+			// Orientation is the one synthetic the client itself holds (-2); echo it back.
+			expect(body.RoomInstanceId).toBe(-2)
+		} finally {
+			await env.DB.prepare('DELETE FROM presence WHERE account_id = 998').run()
 		}
 	})
 

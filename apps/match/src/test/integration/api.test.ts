@@ -3717,11 +3717,14 @@ describe('auth-gated endpoints', () => {
 				method: 'POST',
 				headers: await bearer('961'),
 			})
-		).json()) as { roomInstance: { roomInstanceId: number } | null; isOnline: boolean }
+		).json()) as {
+			roomInstance: { roomInstanceId: number; roomId: number } | null
+			isOnline: boolean
+		}
 		expect(hb.isOnline).toBe(true)
-			// The offline dorm is a server-side marker, not a room: the 2023 client is in sync
-		// only with roomInstance null (answered -2 before the presence fix).
-		expect(hb.roomInstance).toBeNull()
+		// Orientation keeps its seed: the client itself holds -2 there, and the heartbeat
+		// must echo that exact id or a new player is bounced out of Orientation.
+		expect(hb.roomInstance).toMatchObject({ roomInstanceId: -2, roomId: 13 })
 	})
 
 	test('an offline-dorm presence is online with no room on every presence answer', async () => {
@@ -3774,6 +3777,8 @@ describe('auth-gated endpoints', () => {
 			// beat (observed live, 2026-12-05).
 			const before = await heartbeat()
 			expect(before).toMatchObject({ isOnline: true, roomInstance: null })
+			// The dorm’s Photon room must not leak through the heartbeat either.
+			expect(JSON.stringify(before)).not.toContain('rec.52')
 
 			// Friends see the same thing: online, in no joinable room.
 			const players = (await (
